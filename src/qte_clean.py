@@ -121,8 +121,10 @@ def build_parser():
     parser.add_argument("--monitor", type=int, default=0,
                         help="monitor index; 0 = follow the game window")
     parser.add_argument("--key", default="space")
-    parser.add_argument("--latency-ms", type=float, default=45.0,
-                        help="base capture+input latency compensation")
+    parser.add_argument("--latency-ms", type=float, default=80.0,
+                        help="capture+input latency compensation in ms; the game "
+                             "registers the key this long after SendInput, so the "
+                             "press is scheduled this much early")
     parser.add_argument("--frame-deg", type=float, default=11.0,
                         help="degrees the needle moves between visible frames")
     parser.add_argument("--fixed-rate", type=float, default=250.0,
@@ -144,6 +146,18 @@ def build_parser():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--debug-frames", default=None,
                         help="save frames around a lock into this directory")
+    parser.add_argument("--min-needle-rate", type=float, default=300.0,
+                        help="minimum deg/s for the needle to be treated as a "
+                             "repair check. Repair checks rotate steadily "
+                             "(~320-350 in the 4K recording) while the "
+                             "on-shoulder struggle check oscillates back and "
+                             "forth and fits to ~250, so this gate blocks the "
+                             "struggle check without touching repair checks. "
+                             "0 disables")
+    parser.add_argument("--repair-hud-min", type=int, default=1200,
+                        help="bright pixels required in the bottom repair bar before any "
+                             "skill-check logic runs (0 disables; hook-struggle frames "
+                             "measure under 40 here)")
     parser.add_argument("--direction", type=int, default=-1, choices=[-1, 0, 1],
                         help="needle rotation: -1 clockwise (repair, default), "
                              "1 counter-clockwise, 0 auto-detect")
@@ -218,6 +232,7 @@ def main(argv=None):
     def reset_detection(reason):
         # Drop every cached sample so a paused/hidden detector cannot act on stale pixels.
         nonlocal ring, sampler, region, zone, fired, unwrapped, last_angle
+        zone_hist.clear()
         nonlocal qte_key, speed, pending_fired, pointer_missing, missing_frames, last_need
         ring = None
         sampler = None
@@ -249,6 +264,10 @@ def main(argv=None):
         monitor_index = follow if follow is not None else 1
     monitor_index = max(1, min(monitor_index, len(monitors) - 1))
     monitor = monitors[monitor_index]
+    hud_region = fast_geo.hud_region(monitor)
+    zone_hist = []
+    hud_hits = 0
+    repair_armed = False
 
     ring = None
     sampler = None
@@ -307,6 +326,7 @@ def main(argv=None):
         nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
         nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log
+        nonlocal hud_hits, repair_armed
         try:
             while True:
                 now = time.monotonic()
@@ -352,6 +372,39 @@ def main(argv=None):
                     time.sleep(1 / 120)
                     continue
     
+
+                # Hard gate: only act while the generator repair bar is on
+                # screen. Hook struggles, the killer red stain, the terror
+                # heartbeat and ordinary scenery never draw this bar.
+                if args.repair_hud_min > 0:
+                    hud_gray = cv2.cvtColor(
+                        np.asarray(sct.grab(hud_region), dtype=np.uint8)[:, :, :3],
+                        cv2.COLOR_BGR2GRAY)
+                    hud_score = fast_geo.repair_hud_score(hud_gray)
+                    # Resolution-independent gate: the bar covers a fixed
+                    # fraction of the strip, so scale the required pixel count
+                    # by the strip area (4K needs ~4x the pixels of 1080p).
+                    strip_area = max(1, hud_region["width"] * hud_region["height"])
+                    scaled = int(strip_area * 0.00095)
+                    hud_need = scaled if args.repair_hud_min == 1200 else args.repair_hud_min
+                    hud_need = max(120, hud_need)
+                else:
+                    hud_score = 0
+                    hud_need = 0
+                hud_hits = hud_hits + 1 if hud_need and hud_score >= hud_need else 0
+                if hud_hits >= 2:
+                    repair_armed = True
+                elif hud_hits == 0:
+                    repair_armed = False
+                if not repair_armed:
+                    if zone_hist or ring is not None:
+                        reset_detection("no_repair_hud")
+                    if now - last_stat_log >= 3.0:
+                        last_stat_log = now
+                        log("stats", seen_qte=seen_qt, hits=hits,
+                            fired_qte=fired_qt, repair=False, hud_score=hud_score)
+                    time.sleep(1 / 240)
+                    continue
 
                 if ring is None and learned_ring is not None:
                     cx, cy, radius = learned_ring
@@ -489,7 +542,10 @@ def main(argv=None):
                     time.sleep(0.05)
                     continue
     
-                found_zone = fast_geo.find_zone(sampler.thickness(gray))
+                zone_hist.append(sampler.thickness(gray))
+                if len(zone_hist) > 12:
+                    del zone_hist[0]
+                found_zone = fast_geo.find_zone_stable(zone_hist)
                 if now - last_stat_log >= 3.0:
                     last_stat_log = now
                     log("stats", seen_qte=seen_qt, hits=hits, fired_qte=fired_qt,
@@ -619,34 +675,45 @@ def main(argv=None):
                 # before fitting, otherwise the slope is halved.
                 # Use the MEDIAN of per-pair instantaneous rates. A least-squares
                 # fit is dragged down by frozen frames; the median ignores them.
-                inst = []
-                # Pair each *moving* sample with the previous moving sample.
-                # Duplicate frames (pointer unchanged, common when capture runs
-                # faster than the game) would otherwise inflate dt and make the
-                # measured rate too low, causing late presses (good not great).
-                moving = [(t, v) for t, v in samples if True]
-                prev = None
-                for t_i, v_i in moving:
-                    if prev is not None:
-                        dt_i = t_i - prev[0]
-                        dv_i = v_i - prev[1]
-                        if abs(dv_i) >= 0.8 and 0.006 <= dt_i <= 0.250:
-                            inst.append(abs(dv_i) / dt_i)
-                    if prev is None or abs(v_i - prev[1]) >= 0.8:
-                        prev = (t_i, v_i)
-                if len(inst) >= 2:
-                    fitted = float(np.median(inst))
+                # Robust least-squares slope over the whole window. The old
+                # median-of-instantaneous-rates estimator was biased high by
+                # ~25% (400-500 deg/s against a true 300-330), because
+                # duplicate captured frames make the per-pair deltas noisy.
+                fitted = None
+                if len(samples) >= 6:
+                    X = np.asarray([smp[0] for smp in samples], dtype=np.float64)
+                    Y = np.asarray([smp[1] for smp in samples], dtype=np.float64)
+                    keep = np.ones(len(X), dtype=bool)
+                    coef = None
+                    for _ in range(3):
+                        if int(keep.sum()) < 6:
+                            coef = None
+                            break
+                        coef = np.polyfit(X[keep], Y[keep], 1)
+                        resid = Y - np.polyval(coef, X)
+                        keep = np.abs(resid - np.median(resid[keep])) < 12.0
+                    if coef is not None:
+                        fitted = abs(float(coef[0]))
+                if fitted is not None:
                     span = samples[-1][0] - samples[0][0]
                     if args.debug:
-                        print(f"FIT n={len(inst)} span={span*1000:.1f}ms "
-                              f"median={fitted:.0f}", flush=True)
+                        print(f"FIT n={len(samples)} span={span*1000:.1f}ms "
+                              f"robust={fitted:.0f}", flush=True)
                     if 120.0 <= fitted <= 900.0:
                         # Smooth both ways. The previous "max()" only ever
                         # raised the estimate, so one jittery frame (e.g. 407)
                         # permanently biased every later press and made them
                         # land early (normal instead of great).
-                        speed = fitted if speed <= 0 else speed * 0.6 + fitted * 0.4
-                        direction[0] = -1 if (samples[-1][1] - samples[0][1]) < 0 else 1
+                        speed = fitted if speed <= 0 else speed * 0.5 + fitted * 0.5
+                        # This line used to overwrite --direction -1 with a
+                        # per-sample sign, so one noisy frame could flip the
+                        # branch and fire almost a full turn early.
+                        if args.direction > 0:
+                            direction[0] = 1
+                        elif args.direction < 0:
+                            direction[0] = -1
+                        else:
+                            direction[0] = -1 if (samples[-1][1] - samples[0][1]) < 0 else 1
                 key = (zone[0], zone[1])
                 if qte_key is None:
                     qte_key = key
@@ -682,8 +749,17 @@ def main(argv=None):
                 # Prefer the measured rate: real-game needles move ~343 deg/s,
                 # while the web simulator calibrated 250. Using 250 in the real
                 # game makes every press late (good instead of great).
+                # Repair-check needles rotate steadily (~320-350 deg/s in the
+                # 4K/60 recording). The on-shoulder struggle check swings back
+                # and forth, so its robust slope collapses to ~250 deg/s. That
+                # difference is what keeps this tool from pressing space on the
+                # struggle check, the red stain or the terror heartbeat.
+                if args.min_needle_rate > 0.0 and speed < args.min_needle_rate:
+                    continue
+                # Clamp a bad fit so it cannot throw the landing point outside
+                # the Great arc.
                 if speed >= 150.0:
-                    rate = speed
+                    rate = min(max(speed, 260.0), 400.0)
                 elif args.fixed_rate > 0.0:
                     rate = args.fixed_rate
                 else:
