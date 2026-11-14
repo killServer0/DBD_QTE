@@ -302,6 +302,11 @@ def main(argv=None):
     first_seen = None
     latency_ms = args.latency_ms
     press_log = []
+    # After a press we keep watching the needle. The game freezes it the
+    # moment it accepts the key, so the first angle that stops changing IS
+    # the true landing angle. That measured value (not a formula) is what
+    # feeds the latency adaptation.
+    landing_probe = None
     last_gate_log = 0.0
     last_stat_log = 0.0
     enabled = True
@@ -332,6 +337,7 @@ def main(argv=None):
         nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
         nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log
+        nonlocal landing_probe
         nonlocal hud_hits, repair_armed
         try:
             while True:
@@ -666,6 +672,44 @@ def main(argv=None):
                 angle = fast_geo.pointer_angle(
                     sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV))
                 )
+
+                # --- measured landing feedback -------------------------------
+                # Once a key has been pressed the game freezes the needle. Sample
+                # it until two consecutive captures agree, then use that angle as
+                # the TRUE landing point. This replaces the old formula
+                # (landing = angle - rate*wait) which was algebraically identical
+                # to the aim point and therefore always reported an offset of 0.
+                if landing_probe is not None and angle is not None:
+                    if (landing_probe["last"] is not None
+                            and abs((angle - landing_probe["last"] + 180.0) % 360.0 - 180.0) < 0.4):
+                        landing_probe["still"] += 1
+                    else:
+                        landing_probe["still"] = 0
+                    landing_probe["last"] = angle
+                    landing_probe["frames"] += 1
+                    if landing_probe["still"] >= 2 or landing_probe["frames"] > 20:
+                        aim_p = landing_probe["aim"]
+                        landed = float(angle)
+                        err = ((landed - aim_p + 180.0) % 360.0) - 180.0
+                        # For a clockwise needle the angle DECREASES, so a
+                        # landing angle SMALLER than the aim means we pressed
+                        # LATE (the needle had already travelled past the aim
+                        # point). err is negative in that case, and a negative
+                        # error must INCREASE the compensated latency.
+                        adjust = -err / max(80.0, landing_probe["rate"]) * 1000.0
+                        latency_ms = max(0.0, min(220.0, latency_ms + adjust))
+                        press_log.append(round(err, 1))
+                        if len(press_log) > 8:
+                            del press_log[0]
+                        log("counted_qte",
+                            count=control.qte_count if control is not None else hits,
+                            landing=round(landed, 2),
+                            aim=round(aim_p, 2),
+                            offset_deg=round(err, 1),
+                            adjust_ms=round(adjust, 1),
+                            latency_ms=round(latency_ms, 1),
+                            reacted=landing_probe["still"] <= 2)
+                        landing_probe = None
                 if angle is None:
                     pointer_missing += 1
                     if pointer_missing == 1:
@@ -819,15 +863,36 @@ def main(argv=None):
                 else:
                     rate = 342.86
                 centre = (zone[0] + width / 2.0) % 360.0
-                # Without a measured direction we cannot know which way the
-                # needle is travelling; pressing here would use the wrong signed
-                # delta and fire almost a full turn early.
+
+                # --- Aim at the TRAILING edge of the Great arc ----------------
+                # The three zones are laid out along the needle's travel as
+                #     failure -> GREAT -> GOOD -> failure
+                # so the Good band sits on the side the needle EXITS the Great
+                # arc. Measured on 9 recorded 4K checks the dim Good band was
+                # always at -10..-45 deg while +10..+45 deg was empty.
+                #
+                # Consequence: pressing slightly EARLY lands in the failure
+                # zone (bad), pressing slightly LATE merely drops into Good
+                # (a safe normal success). The risk is therefore asymmetric,
+                # and aiming at the geometric centre squanders half of the
+                # useful margin. Bias the aim toward the exit edge instead:
+                # this roughly doubles the tolerable early error while still
+                # keeping the nominal landing inside the Great arc.
+                aim_margin = min(2.0, max(0.5, width * 0.18))
                 if direction[0] == 0:
                     continue
                 if direction[0] < 0:
-                    need = (angle - centre) % 360.0
+                    # Clockwise: angle decreases, enters at zone[1], exits at
+                    # zone[0]. Aim just inside the exit edge.
+                    aim = (zone[0] + aim_margin) % 360.0
                 else:
-                    need = (centre - angle) % 360.0
+                    # Counter-clockwise: enters at zone[0], exits at zone[1].
+                    aim = (zone[1] - aim_margin) % 360.0
+
+                if direction[0] < 0:
+                    need = (angle - aim) % 360.0
+                else:
+                    need = (aim - angle) % 360.0
                 wait_s = need / rate
                 last_need = need
                 horizon = latency_ms / 1000.0
@@ -893,6 +958,7 @@ def main(argv=None):
                     angle=round(angle, 2),
                     zone=[round(zone[0], 2), round(zone[1], 2)],
                     centre=round(centre, 2),
+                    aim=round(aim, 2),
                     wait_ms=round(wait_s * 1000, 2),
                     rate=round(rate, 1),
                     key=args.key,
@@ -917,26 +983,13 @@ def main(argv=None):
                     held = False
                     if control is not None:
                         control.record_qte()
-                    # Close the loop: how far from the zone centre did we land?
-                    # The needle sweeps CLOCKWISE, i.e. its angle DECREASES, so
-                    # the landing angle must subtract the travelled arc. Using
-                    # '+' here reported a bogus +120..140 deg offset on every
-                    # press and drove latency_ms to its 180 ms clamp, which made
-                    # every subsequent press fire immediately (i.e. far early).
-                    travelled = rate * wait_s
-                    landing = ((angle - travelled) if direction[0] < 0
-                               else (angle + travelled)) % 360.0
-                    offset = ((landing - centre + 180.0) % 360.0) - 180.0
-                    press_log.append(round(offset, 1))
-                    if len(press_log) > 8:
-                        del press_log[0]
-                    if abs(offset) > 2.0:
-                        adjust = offset / max(80.0, rate) * 1000.0
-                        latency_ms = max(0.0, min(180.0, latency_ms + adjust))
-                    log("counted_qte",
-                        count=control.qte_count if control is not None else hits,
-                        landing=round(landing, 1), offset_deg=round(offset, 1),
-                        latency_ms=round(latency_ms, 1))
+                    # Arm the measured-landing probe. The previous code
+                    # computed "landing" as angle - rate*wait, which expands to
+                    # exactly the aim point, so offset was ALWAYS 0 and the
+                    # latency adaptor never moved from its initial value.
+                    # Instead we now watch the frozen needle (see above).
+                    landing_probe = {"aim": aim, "rate": rate,
+                                     "last": None, "still": 0, "frames": 0}
         except KeyboardInterrupt:
             pass
         except Exception as exc:
