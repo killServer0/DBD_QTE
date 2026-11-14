@@ -412,6 +412,7 @@ def main(argv=None):
                     time.sleep(1 / 240)
                     continue
 
+                preloaded = None
                 if ring is None and learned_ring is not None:
                     cx, cy, radius = learned_ring
                     locked_source = "learned"
@@ -436,8 +437,6 @@ def main(argv=None):
                     cx, cy, radius = base_cx, base_cy, base_r
                     hint = max(40.0, base_r)
                     found = None
-
-                    preloaded = None
                     if not args.autolocate_ring:
                         # Prove the constant position on this very frame before
                         # trusting it. Never cache a guess. The measured ring
@@ -833,8 +832,11 @@ def main(argv=None):
                 # The measured angle belongs to the frame that produced it, not
                 # to t_cap of the *current* frame. Using the wrong instant made
                 # every press one frame late (good instead of great).
-                angle_t = last_angle_change if last_angle_change else t_cap
-                t_angle = t_cap if abs(t_cap - angle_t) < 0.5 else angle_t
+                # This angle was measured on THIS frame, so time it with the
+                # current capture timestamp. Falling back to last_angle_change
+                # used a stale instant whenever the pointer happened to hold
+                # still, which shifted fire_at earlier and pressed too soon.
+                t_angle = t_cap
                 if args.trace:
                     log("frame", angle=round(angle,2), zs=round(zone[0],1), ze=round(zone[1],1),
                         width=round(width,1), need=round(need,1), rate=round(rate,1),
@@ -897,7 +899,14 @@ def main(argv=None):
                     if control is not None:
                         control.record_qte()
                     # Close the loop: how far from the zone centre did we land?
-                    landing = (angle + rate * (wait_s)) % 360.0
+                    # The needle sweeps CLOCKWISE, i.e. its angle DECREASES, so
+                    # the landing angle must subtract the travelled arc. Using
+                    # '+' here reported a bogus +120..140 deg offset on every
+                    # press and drove latency_ms to its 180 ms clamp, which made
+                    # every subsequent press fire immediately (i.e. far early).
+                    travelled = rate * wait_s
+                    landing = ((angle - travelled) if direction[0] < 0
+                               else (angle + travelled)) % 360.0
                     offset = ((landing - centre + 180.0) % 360.0) - 180.0
                     press_log.append(round(offset, 1))
                     if len(press_log) > 8:
