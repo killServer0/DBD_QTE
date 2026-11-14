@@ -152,7 +152,7 @@ def build_parser():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--debug-frames", default=None,
                         help="save frames around a lock into this directory")
-    parser.add_argument("--min-needle-rate", type=float, default=300.0,
+    parser.add_argument("--min-needle-rate", type=float, default=295.0,
                         help="minimum deg/s for the needle to be treated as a "
                              "repair check. Repair checks rotate steadily "
                              "(~320-350 in the 4K recording) while the "
@@ -809,8 +809,11 @@ def main(argv=None):
                     continue
                 # Clamp a bad fit so it cannot throw the landing point outside
                 # the Great arc.
+                # Upper bound 420 deg/s: Hyperfocus at 6 stacks reaches
+                # 327 * 1.24 ~= 406 deg/s, so 420 keeps a margin while still
+                # rejecting a wild over-estimate (which would press early).
                 if speed >= 150.0:
-                    rate = min(max(speed, 260.0), 400.0)
+                    rate = min(max(speed, 255.0), 420.0)
                 elif args.fixed_rate > 0.0:
                     rate = args.fixed_rate
                 else:
