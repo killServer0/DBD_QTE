@@ -843,9 +843,25 @@ def main(argv=None):
                         wait_ms=round(wait_s*1000,2), fired=fired)
                 fire_at = t_angle + wait_s - horizon
                 now2 = time.monotonic()
-                if fire_at - now2 > half_s + 0.004:
+
+                # --- Never-miss arming window ---------------------------------
+                # The Great arc is often only ~10 deg wide. At ~320 deg/s that
+                # is +-16 ms around the centre, which is NARROWER than one
+                # 60 fps frame (16.7 ms): the needle can jump clean over the
+                # whole window between two captures and the check would never
+                # fire. Guarantee at least one frame of slack so a check that
+                # is due is always pressed, and cap the early side so we do
+                # not press while still far away.
+                frame_s = 1.0 / 60.0
+                early_slack = max(half_s + 0.004, frame_s)
+                # Do not press absurdly early even if need is large: allow at
+                # most one frame plus the scheduled wait.
+                if fire_at - now2 > early_slack:
                     continue
-                if fire_at < now2 - half_s:
+                # If we are already at/past the moment, only accept a press
+                # while the needle can still land inside the arc (plus one
+                # frame of slack); beyond that it is genuinely too late.
+                if fire_at < now2 - half_s - frame_s:
                     continue
                 # Guard against pressing on a stale estimate: the needle must
                 # still be approaching the zone (never past its centre).
