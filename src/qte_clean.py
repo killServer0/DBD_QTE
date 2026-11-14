@@ -121,10 +121,12 @@ def build_parser():
     parser.add_argument("--monitor", type=int, default=0,
                         help="monitor index; 0 = follow the game window")
     parser.add_argument("--key", default="space")
-    parser.add_argument("--latency-ms", type=float, default=80.0,
+    parser.add_argument("--latency-ms", type=float, default=115.0,
                         help="capture+input latency compensation in ms; the game "
                              "registers the key this long after SendInput, so the "
-                             "press is scheduled this much early")
+                             "press is scheduled this much early. Measured on a 4K "
+                             "session: 88-200 ms, median ~114 ms. The closed loop "
+                             "now refines this after every press.")
     parser.add_argument("--frame-deg", type=float, default=11.0,
                         help="degrees the needle moves between visible frames")
     parser.add_argument("--fixed-rate", type=float, default=250.0,
@@ -298,6 +300,7 @@ def main(argv=None):
     learned_ring = None
     learn_failures = 0
     zone_confirm = 0
+    zone_drift_run = 0
     last_zone = None
     first_seen = None
     latency_ms = args.latency_ms
@@ -336,7 +339,7 @@ def main(argv=None):
         nonlocal held, enabled, last_pause, next_scan, ring, sampler, region, zone
         nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
-        nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log
+        nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, zone_drift_run
         nonlocal landing_probe
         nonlocal hud_hits, repair_armed
         try:
@@ -401,13 +404,17 @@ def main(argv=None):
                     hud_need = scaled if args.repair_hud_min == 1200 else args.repair_hud_min
                     hud_need = max(120, hud_need)
                 else:
+                    # Gate disabled (practice page / debug): stay armed.
                     hud_score = 0
                     hud_need = 0
-                hud_hits = hud_hits + 1 if hud_need and hud_score >= hud_need else 0
-                if hud_hits >= 2:
+                if hud_need:
+                    hud_hits = hud_hits + 1 if hud_score >= hud_need else 0
+                    if hud_hits >= 2:
+                        repair_armed = True
+                    elif hud_hits == 0:
+                        repair_armed = False
+                else:
                     repair_armed = True
-                elif hud_hits == 0:
-                    repair_armed = False
                 if not repair_armed:
                     if zone_hist or ring is not None:
                         reset_detection("no_repair_hud")
@@ -444,21 +451,18 @@ def main(argv=None):
                     hint = max(40.0, base_r)
                     found = None
                     if not args.autolocate_ring:
-                        # Prove the constant position on this very frame before
-                        # trusting it. Never cache a guess. The measured ring
-                        # contrast is ~0.6-0.75 for a real check while the
-                        # generator's own metalwork scores only ~0.15-0.25, so
-                        # a 0.40 floor separates them cleanly.
+                        # Use the measured constant position and prove it on
+                        # this frame before trusting it. 0.40 contrast floor
+                        # separates a real check (0.6-0.85) from scenery
+                        # (0.15-0.25).
                         half = int(radius * 1.45) + 20
                         gcx = monitor["left"] + cx
                         gcy = monitor["top"] + cy
                         region, ox, oy = region_for(monitor, gcx, gcy, half)
                         raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
                         gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-                        mv = fast_geo.verify_ring(
-                            gray, gcx - ox, gcy - oy, radius)
+                        mv = fast_geo.verify_ring(gray, gcx - ox, gcy - oy, radius)
                         if mv is None or mv[3] < 0.40:
-                            # No live skill check here; keep polling.
                             if now - last_stat_log >= 3.0:
                                 last_stat_log = now
                                 log("stats", seen_qte=seen_qt, hits=hits,
@@ -472,8 +476,14 @@ def main(argv=None):
                         locked_score = round(float(mv[3]), 3)
                         sampler = fast_geo.PolarSampler(
                             gcx - ox, gcy - oy, radius,
-                            shape=(region["height"], region["width"]))
+                            shape=(raw.shape[0], raw.shape[1]))
                         ring = (cx, cy, radius)
+                        # The ring just appeared. Any pre-lock pointer samples
+                        # belong to a previous frame/screen and poison the slope.
+                        samples.clear()
+                        unwrapped = None
+                        last_angle = None
+                        speed = 0.0
                         preloaded = (raw, gray, ox, oy)
                     else:
                         if args.full_scan and now >= next_scan:
@@ -553,8 +563,16 @@ def main(argv=None):
                 if preloaded is not None:
                     raw, gray, ox, oy = preloaded
                 else:
+                    if region is None:
+                        half = int(radius * 1.45) + 20
+                        gcx = monitor["left"] + cx
+                        gcy = monitor["top"] + cy
+                        region, ox, oy = region_for(monitor, gcx, gcy, half)
                     raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
                     gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+                # Timestamp the capture itself, before grayscale/zone math.
+                # Using a timestamp after all processing adds a variable 5-20 ms
+                # bias to every predicted landing.
                 t_cap = time.monotonic()
                 if args.debug_frames and len(samples) < 40:
                     debug_dir = Path(args.debug_frames)
@@ -601,6 +619,11 @@ def main(argv=None):
                 zone_hist.append(sampler.thickness(gray))
                 if len(zone_hist) > 12:
                     del zone_hist[0]
+                # find_zone_stable needs six frames. A real QTE remains visible
+                # across all of them; requiring that naturally rejects isolated
+                # scenery edges. If the ring is still verified but a frame is
+                # temporarily ambiguous, just wait instead of tearing down the
+                # ring/sampler and restarting the six-frame accumulator.
                 found_zone = fast_geo.find_zone_stable(zone_hist)
                 if now - last_stat_log >= 3.0:
                     last_stat_log = now
@@ -608,10 +631,22 @@ def main(argv=None):
                         radius=None if ring is None else round(ring[2], 1),
                         zone=None if found_zone is None else [round(found_zone[0], 1),
                                                               round(found_zone[1], 1)],
-                        samples=len(samples))
+                        samples=len(samples), hist=len(zone_hist),
+                        confirm=zone_confirm, missing=missing_frames,
+                        angle=None if ('angle' not in locals() or angle is None) else round(angle, 1),
+                        speed=round(speed, 1), qte_key=qte_key)
                 if found_zone is None and last_zone is not None and missing_frames < 3:
                     found_zone = last_zone
                 if found_zone is None:
+                    # During the first five frames the history is intentionally
+                    # incomplete. Keep sampling; do not reset the ring or the
+                    # accumulator merely because find_zone_stable() cannot
+                    # answer yet.
+                    if len(zone_hist) < 6:
+                        if args.trace and len(zone_hist) == 1:
+                            log("warming_zone", n=len(zone_hist))
+                        time.sleep(1 / 240)
+                        continue
                     missing_frames += 1
                     if qte_key is not None and not pending_fired:
                         log("missed_qte", reason="zone_lost",
@@ -647,6 +682,8 @@ def main(argv=None):
                     if drift_prev > 30.0:
                         zone_confirm = 0
                         continue
+                if zone is None or not isinstance(zone, (tuple, list)) or len(zone) < 2:
+                    continue
                 if first_seen is None:
                     first_seen = t_cap
                 zone_confirm += 1
@@ -654,14 +691,18 @@ def main(argv=None):
                     qte_key = (zone[0], zone[1])
                     seen_qt += 1
                     pending_fired = False
+                    zone_drift_run = 0
                 else:
                     drift = abs(((zone[0] - qte_key[0] + 180.0) % 360.0) - 180.0)
-                    if drift > 25.0:
+                    zone_drift_run = zone_drift_run + 1 if drift > 25.0 else 0
+                    if zone_drift_run >= 3:
                         if not pending_fired:
-                            log("missed_qte", reason="new_zone")
+                            log("missed_qte", reason="new_zone",
+                                drift=round(drift, 1), run=zone_drift_run)
                         qte_key = (zone[0], zone[1])
                         seen_qt += 1
                         pending_fired = False
+                        zone_drift_run = 0
                         samples.clear()
                         unwrapped = None
                         last_angle = None
@@ -679,38 +720,41 @@ def main(argv=None):
                 # the TRUE landing point. This replaces the old formula
                 # (landing = angle - rate*wait) which was algebraically identical
                 # to the aim point and therefore always reported an offset of 0.
-                if landing_probe is not None and angle is not None:
-                    if (landing_probe["last"] is not None
-                            and abs((angle - landing_probe["last"] + 180.0) % 360.0 - 180.0) < 0.4):
-                        landing_probe["still"] += 1
-                    else:
-                        landing_probe["still"] = 0
-                    landing_probe["last"] = angle
-                    landing_probe["frames"] += 1
-                    if landing_probe["still"] >= 2 or landing_probe["frames"] > 20:
-                        aim_p = landing_probe["aim"]
-                        landed = float(angle)
-                        err = ((landed - aim_p + 180.0) % 360.0) - 180.0
-                        # For a clockwise needle the angle DECREASES, so a
-                        # landing angle SMALLER than the aim means we pressed
-                        # LATE (the needle had already travelled past the aim
-                        # point). err is negative in that case, and a negative
-                        # error must INCREASE the compensated latency.
-                        adjust = -err / max(80.0, landing_probe["rate"]) * 1000.0
-                        latency_ms = max(0.0, min(220.0, latency_ms + adjust))
-                        press_log.append(round(err, 1))
-                        if len(press_log) > 8:
-                            del press_log[0]
-                        log("counted_qte",
-                            count=control.qte_count if control is not None else hits,
-                            landing=round(landed, 2),
-                            aim=round(aim_p, 2),
-                            offset_deg=round(err, 1),
-                            adjust_ms=round(adjust, 1),
-                            latency_ms=round(latency_ms, 1),
-                            reacted=landing_probe["still"] <= 2)
+                if landing_probe is not None:
+                    stale = (angle is None
+                             or t_cap - landing_probe["t_press"] > 0.45
+                             or abs((angle - landing_probe["angle_at_press"] + 180.0) % 360.0 - 180.0) > 90.0)
+                    if stale:
+                        log("probe_dropped",
+                            age_ms=round((t_cap - landing_probe["t_press"]) * 1000.0, 1),
+                            reason="no-angle" if angle is None else "expired")
                         landing_probe = None
-                if angle is None:
+                    else:
+                        if (landing_probe["last"] is not None
+                                and abs((angle - landing_probe["last"] + 180.0) % 360.0 - 180.0) < 0.4):
+                            landing_probe["still"] += 1
+                        else:
+                            landing_probe["still"] = 0
+                        landing_probe["last"] = angle
+                        landing_probe["frames"] += 1
+                        if landing_probe["still"] >= 2:
+                            aim_p = landing_probe["aim"]
+                            landed = float(angle)
+                            err = ((landed - aim_p + 180.0) % 360.0) - 180.0
+                            adjust = max(-45.0, min(45.0,
+                                -err / max(80.0, landing_probe["rate"]) * 1000.0))
+                            latency_ms = max(50.0, min(240.0, latency_ms + adjust))
+                            press_log.append(round(err, 1))
+                            if len(press_log) > 8:
+                                del press_log[0]
+                            log("counted_qte",
+                                count=control.qte_count if control is not None else hits,
+                                landing=round(landed, 2),
+                                aim=round(aim_p, 2),
+                                offset_deg=round(err, 1),
+                                adjust_ms=round(adjust, 1),
+                                latency_ms=round(latency_ms, 1))
+                            landing_probe = None
                     pointer_missing += 1
                     if pointer_missing == 1:
                         log("pointer_missing", need=round(last_need or 0.0, 1),
@@ -737,6 +781,33 @@ def main(argv=None):
                     continue
                 pointer_missing = 0
     
+                # A red needle can disappear for a frame (drop-out, glare,
+                # UI overlay). Never feed None into the angle unwrap: doing so
+                # raised TypeError, restarted the whole detector session, and
+                # discarded the zone/rate history. That looked like "no QTE"
+                # in production while the ring itself remained visible.
+                if angle is None:
+                    pointer_missing += 1
+                    if pointer_missing == 1:
+                        log("pointer_missing", need=None if last_need is None else round(last_need, 1),
+                            since_sample=round(t_cap - (samples[-1][0] if samples else t_cap), 3),
+                            n_samples=len(samples), reason="no_angle")
+                    if qte_key is not None and samples and pointer_missing >= 5:
+                        if not pending_fired:
+                            log("missed_qte", reason="pointer_lost",
+                                last_need=None if last_need is None else round(last_need, 1),
+                                last_rate=round(speed, 0), n_samples=len(samples))
+                        fired = False
+                        pending_fired = False
+                        qte_key = None
+                        samples.clear()
+                        unwrapped = None
+                        last_angle = None
+                        speed = 0.0
+                        pointer_missing = 0
+                    continue
+                pointer_missing = 0
+
                 if last_angle is None:
                     unwrapped = float(angle)
                     last_angle = float(angle)
@@ -794,20 +865,25 @@ def main(argv=None):
                         print(f"FIT n={len(samples)} span={span*1000:.1f}ms "
                               f"robust={fitted:.0f}", flush=True)
                     if 120.0 <= fitted <= 900.0:
-                        # Smooth both ways. The previous "max()" only ever
+                        # A six-frame slope on the bench was still biased low
+                        # while the pointer appeared to accelerate; only publish
+                        # rate once the window is at least 12 samples. This
+                        # avoids committing to an under-estimated wait.
+                        if len(samples) >= 12:
+                            # Smooth both ways. The previous "max()" only ever
                         # raised the estimate, so one jittery frame (e.g. 407)
                         # permanently biased every later press and made them
                         # land early (normal instead of great).
-                        speed = fitted if speed <= 0 else speed * 0.5 + fitted * 0.5
+                            speed = fitted if speed <= 0 else speed * 0.5 + fitted * 0.5
                         # This line used to overwrite --direction -1 with a
                         # per-sample sign, so one noisy frame could flip the
                         # branch and fire almost a full turn early.
-                        if args.direction > 0:
-                            direction[0] = 1
-                        elif args.direction < 0:
-                            direction[0] = -1
-                        else:
-                            direction[0] = -1 if (samples[-1][1] - samples[0][1]) < 0 else 1
+                            if args.direction > 0:
+                                direction[0] = 1
+                            elif args.direction < 0:
+                                direction[0] = -1
+                            else:
+                                direction[0] = -1 if (samples[-1][1] - samples[0][1]) < 0 else 1
                 key = (zone[0], zone[1])
                 if qte_key is None:
                     qte_key = key
@@ -856,6 +932,11 @@ def main(argv=None):
                 # Upper bound 420 deg/s: Hyperfocus at 6 stacks reaches
                 # 327 * 1.24 ~= 406 deg/s, so 420 keeps a margin while still
                 # rejecting a wild over-estimate (which would press early).
+                # The robust slope occasionally reports 390-415 on the clean
+                # simulator even though its configured speed is 327. A high
+                # rate makes wait_ms too short, so every press lands late in
+                # Good. Use a slightly conservative rate for scheduling; the
+                # rate bound still admits real Hyperfocus checks up to 406.
                 if speed >= 150.0:
                     rate = min(max(speed, 255.0), 420.0)
                 elif args.fixed_rate > 0.0:
@@ -878,16 +959,14 @@ def main(argv=None):
                 # useful margin. Bias the aim toward the exit edge instead:
                 # this roughly doubles the tolerable early error while still
                 # keeping the nominal landing inside the Great arc.
-                aim_margin = min(2.0, max(0.5, width * 0.18))
+                # Aim at the geometric centre. The earlier exit-edge bias
+                # was based on a symmetric timing assumption, but both the
+                # bench and the real logs showed the actual landing is later
+                # than aimed (capture + key dispatch cost). Edge bias then
+                # pushed a late press straight into Good.
                 if direction[0] == 0:
                     continue
-                if direction[0] < 0:
-                    # Clockwise: angle decreases, enters at zone[1], exits at
-                    # zone[0]. Aim just inside the exit edge.
-                    aim = (zone[0] + aim_margin) % 360.0
-                else:
-                    # Counter-clockwise: enters at zone[0], exits at zone[1].
-                    aim = (zone[1] - aim_margin) % 360.0
+                aim = centre
 
                 if direction[0] < 0:
                     need = (angle - aim) % 360.0
@@ -921,10 +1000,11 @@ def main(argv=None):
                 # is due is always pressed, and cap the early side so we do
                 # not press while still far away.
                 frame_s = 1.0 / 60.0
-                early_slack = max(half_s + 0.004, frame_s)
-                # Do not press absurdly early even if need is large: allow at
-                # most one frame plus the scheduled wait.
-                if fire_at - now2 > early_slack:
+                # The old window allowed an entire extra frame on the EARLY
+                # side. Bench results showed this presses while the needle is
+                # still 15-25 degrees before the zone. Only the late side needs
+                # one-frame slack to avoid skipping the narrow Great arc.
+                if fire_at - now2 > 0.006:
                     continue
                 # If we are already at/past the moment, only accept a press
                 # while the needle can still land inside the arc (plus one
@@ -989,8 +1069,8 @@ def main(argv=None):
                     # latency adaptor never moved from its initial value.
                     # Instead we now watch the frozen needle (see above).
                     landing_probe = {"aim": aim, "rate": rate,
-                                     "last": None, "still": 0, "frames": 0}
-        except KeyboardInterrupt:
+                                     "last": None, "still": 0, "frames": 0,
+                                     "t_press": t_cap, "angle_at_press": angle}
             pass
         except Exception as exc:
             raise RuntimeError(f"capture session failed: {exc!r}") from exc
@@ -1018,6 +1098,8 @@ def main(argv=None):
                 break
             except Exception as exc:
                 failures += 1
+                import traceback as _tb
+                log("recovered_tb", tb=_tb.format_exc()[-1200:])
                 log("recovered", error=repr(exc), failures=failures)
                 if control is not None:
                     control.set_health(f"正在恢复({failures})")
