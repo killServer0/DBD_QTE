@@ -136,6 +136,12 @@ def build_parser():
     parser.add_argument("--assume-center", action="store_true", default=True)
     parser.add_argument("--no-assume-center", dest="assume_center", action="store_false")
     parser.add_argument("--full-scan", action="store_true")
+    parser.add_argument("--autolocate-ring", action="store_true",
+                        help="search for the ring each time instead of using the "
+                             "measured constant position (0.4999W, 0.4907H, "
+                             "0.0597H). The constant position is identical across "
+                             "independent 4K sessions; auto-locating could lock "
+                             "onto the wrong circle and then poison every press.")
     parser.add_argument("--center-radius", type=float, default=0.0602,
                         help="ring radius as a fraction of monitor height; real game is ~0.060")
     parser.add_argument("--zone-scale", type=float, default=1.0)
@@ -420,74 +426,116 @@ def main(argv=None):
                     )
                     ring = (cx, cy, radius)
                 elif ring is None:
-                    cx = monitor["width"] / 2.0
-                    cy = monitor["height"] / 2.0
-                    hint = max(40.0, monitor["height"] * args.center_radius)
+                    # The skill-check ring sits at a FIXED position: measured
+                    # (0.4999W, 0.4907H, 0.0597H) with sub-pixel spread across
+                    # two independent 4K/60 sessions. Note cy is ~0.9% of screen
+                    # height ABOVE the geometric centre, so searching outward
+                    # from H/2 could settle on the wrong circle and then poison
+                    # the pointer sampling and the needle-rate estimate.
+                    base_cx, base_cy, base_r = fast_geo.ring_origin(monitor)
+                    cx, cy, radius = base_cx, base_cy, base_r
+                    hint = max(40.0, base_r)
                     found = None
-                    if args.full_scan and now >= next_scan:
-                        next_scan = now + 0.05
-                        full = np.asarray(sct.grab(monitor), dtype=np.uint8)[:, :, :3]
-                        found = find_ring(full)
-                        if found is not None:
-                            cx, cy, hint = found
-                    if args.assume_center:
-                        # Grab only the centre region: a full 4K grab plus two
-                        # colour conversions per frame is the heaviest step.
-                        side = int(min(monitor["height"] * 0.62,
-                                       monitor["width"] * 0.62))
-                        side = max(160, side - side % 2)
-                        center_region, cox, coy = region_for(
-                            monitor,
-                            monitor["left"] + monitor["width"] / 2.0,
-                            monitor["top"] + monitor["height"] / 2.0,
-                            side // 2,
-                        )
-                        centre = np.asarray(sct.grab(center_region), dtype=np.uint8)[:, :, :3]
-                        measured = ring_finder.find_center_ring(
-                            cv2.cvtColor(centre, cv2.COLOR_BGR2GRAY),
-                            cv2.cvtColor(centre, cv2.COLOR_BGR2HSV),
-                            (monitor["left"] + monitor["width"] / 2.0) - cox,
-                            (monitor["top"] + monitor["height"] / 2.0) - coy,
-                            hint,
-                            window_side=side,
-                        )
-                        if measured is not None:
-                            mcx, mcy, mrad, mscore = measured
-                            measured = (mcx + cox - monitor["left"],
-                                        mcy + coy - monitor["top"],
-                                        mrad, mscore)
-                        if measured is not None:
-                            cx, cy, radius, score = measured
-                            locked_source = "auto"
-                            locked_score = round(float(score), 2)
-                        else:
-                            # No real ring measured. Do NOT invent one: a guessed
-                            # circle reads random scenery and would fire space at
-                            # palettes, vaults and menus. Keep polling instead.
-                            ring = None
-                            sampler = None
-                            region = None
-                            if args.debug:
-                                print("waiting for a real skill-check ring", flush=True)
-                            time.sleep(1 / 120)
+
+                    preloaded = None
+                    if not args.autolocate_ring:
+                        # Prove the constant position on this very frame before
+                        # trusting it. Never cache a guess. The measured ring
+                        # contrast is ~0.6-0.75 for a real check while the
+                        # generator's own metalwork scores only ~0.15-0.25, so
+                        # a 0.40 floor separates them cleanly.
+                        half = int(radius * 1.45) + 20
+                        gcx = monitor["left"] + cx
+                        gcy = monitor["top"] + cy
+                        region, ox, oy = region_for(monitor, gcx, gcy, half)
+                        raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
+                        gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
+                        mv = fast_geo.verify_ring(
+                            gray, gcx - ox, gcy - oy, radius)
+                        if mv is None or mv[3] < 0.40:
+                            # No live skill check here; keep polling.
+                            if now - last_stat_log >= 3.0:
+                                last_stat_log = now
+                                log("stats", seen_qte=seen_qt, hits=hits,
+                                    fired_qte=fired_qt, repair=True,
+                                    ring_ok=False, cx=round(cx, 1),
+                                    cy=round(cy, 1), radius=round(radius, 1),
+                                    contrast=None if mv is None else round(mv[3], 3))
+                            time.sleep(1 / 240)
                             continue
-                    elif found is not None:
-                        cx, cy, radius = found
-                        locked_source = "full_scan"
-                        locked_score = None
+                        locked_source = "constant"
+                        locked_score = round(float(mv[3]), 3)
+                        sampler = fast_geo.PolarSampler(
+                            gcx - ox, gcy - oy, radius,
+                            shape=(region["height"], region["width"]))
+                        ring = (cx, cy, radius)
+                        preloaded = (raw, gray, ox, oy)
                     else:
-                        time.sleep(1 / 240)
-                        continue
-                    # cx/cy are monitor-local; region_for needs global coords.
-                    half = int(radius * 1.45) + 20
-                    gcx = monitor["left"] + cx
-                    gcy = monitor["top"] + cy
-                    region, ox, oy = region_for(monitor, gcx, gcy, half)
-                    sampler = fast_geo.PolarSampler(
-                        gcx - ox, gcy - oy, radius,
-                        shape=(region["height"], region["width"])
-                    )
-                    ring = (cx, cy, radius)
+                        if args.full_scan and now >= next_scan:
+                            next_scan = now + 0.05
+                            full = np.asarray(sct.grab(monitor), dtype=np.uint8)[:, :, :3]
+                            found = find_ring(full)
+                            if found is not None:
+                                cx, cy, hint = found
+                        if args.assume_center:
+                            # Grab only the centre region: a full 4K grab plus two
+                            # colour conversions per frame is the heaviest step.
+                            side = int(min(monitor["height"] * 0.62,
+                                           monitor["width"] * 0.62))
+                            side = max(160, side - side % 2)
+                            center_region, cox, coy = region_for(
+                                monitor,
+                                monitor["left"] + monitor["width"] / 2.0,
+                                monitor["top"] + monitor["height"] / 2.0,
+                                side // 2,
+                            )
+                            centre = np.asarray(sct.grab(center_region), dtype=np.uint8)[:, :, :3]
+                            measured = ring_finder.find_center_ring(
+                                cv2.cvtColor(centre, cv2.COLOR_BGR2GRAY),
+                                cv2.cvtColor(centre, cv2.COLOR_BGR2HSV),
+                                (monitor["left"] + monitor["width"] / 2.0) - cox,
+                                (monitor["top"] + monitor["height"] / 2.0) - coy,
+                                hint,
+                                window_side=side,
+                            )
+                            if measured is not None:
+                                mcx, mcy, mrad, mscore = measured
+                                measured = (mcx + cox - monitor["left"],
+                                            mcy + coy - monitor["top"],
+                                            mrad, mscore)
+                            if measured is not None:
+                                cx, cy, radius, score = measured
+                                locked_source = "auto"
+                                locked_score = round(float(score), 2)
+                            else:
+                                # No real ring measured. Do NOT invent one: a guessed
+                                # circle reads random scenery and would fire space at
+                                # palettes, vaults and menus. Keep polling instead.
+                                ring = None
+                                sampler = None
+                                region = None
+                                if args.debug:
+                                    print("waiting for a real skill-check ring", flush=True)
+                                time.sleep(1 / 120)
+                                continue
+                        elif found is not None:
+                            cx, cy, radius = found
+                            locked_source = "full_scan"
+                            locked_score = None
+                        else:
+                            time.sleep(1 / 240)
+                            continue
+                    if preloaded is None:
+                        # cx/cy are monitor-local; region_for needs global coords.
+                        half = int(radius * 1.45) + 20
+                        gcx = monitor["left"] + cx
+                        gcy = monitor["top"] + cy
+                        region, ox, oy = region_for(monitor, gcx, gcy, half)
+                        sampler = fast_geo.PolarSampler(
+                            gcx - ox, gcy - oy, radius,
+                            shape=(region["height"], region["width"])
+                        )
+                        ring = (cx, cy, radius)
                     if locked_source == "auto":
                         if learned_ring is None or abs(radius - learned_ring[2]) > learned_ring[2] * 0.08:
                             log("learned_geometry", cx=round(cx, 1), cy=round(cy, 1),
@@ -497,18 +545,21 @@ def main(argv=None):
                     log("locked", cx=round(cx, 1), cy=round(cy, 1),
                         radius=round(radius, 1), source=locked_source,
                         score=locked_score)
-                raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
+                if preloaded is not None:
+                    raw, gray, ox, oy = preloaded
+                else:
+                    raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
+                    gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
                 t_cap = time.monotonic()
                 if args.debug_frames and len(samples) < 40:
                     debug_dir = Path(args.debug_frames)
                     debug_dir.mkdir(parents=True, exist_ok=True)
                     cv2.imwrite(str(debug_dir / f"sample_{seen_qt:03d}_{len(samples):03d}.png"), raw)
-                gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
                 if ring is not None and not args.full_scan:
                     check_cx = (monitor["left"] + ring[0]) - ox
                     check_cy = (monitor["top"] + ring[1]) - oy
                     verified = fast_geo.verify_ring(gray, check_cx, check_cy, ring[2])
-                    if verified is None or verified[3] < 0.030:
+                    if verified is None or verified[3] < 0.40:
                         # No live skill-check here. This is completely normal:
                         # most of the time there is no QTE on screen. Drop only
                         # the per-QTE state and keep the learned screen geometry
@@ -741,10 +792,11 @@ def main(argv=None):
                 if zone_confirm < 2:
                     continue
                 if len(samples) < 4 or speed <= 0.0:
-                    seen_for = t_cap - (first_seen if first_seen else t_cap)
-                    if seen_for < 0.35:
-                        continue
-                    speed = 343.0
+                    # No usable slope yet. Do NOT fall back to a blind 343
+                    # deg/s: that default would slip past the minimum-rate
+                    # gate below and let a struggle check or a flickering
+                    # false positive fire a key. Wait for a real measurement.
+                    continue
     
                 # Prefer the measured rate: real-game needles move ~343 deg/s,
                 # while the web simulator calibrated 250. Using 250 in the real
