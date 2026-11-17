@@ -116,6 +116,13 @@ def region_for(monitor, cx, cy, half):
     return {"left": left, "top": top, "width": width, "height": height}, left, top
 
 
+# The in-game Great arc is a fixed 3% of the circle (10.8 deg) regardless of
+# perks. Our pixel detector usually measures a narrower core (10-13 deg total),
+# so verdict logging must not use that measured width or a late-but-fine
+# landing gets reported as MISS even though the game scored it Great.
+GAME_GREAT_HALF_DEG = 5.4
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="DBD perfect QTE assistant")
     parser.add_argument("--monitor", type=int, default=0,
@@ -175,6 +182,9 @@ def build_parser():
                         help="only act while this process is foreground; repeatable")
     parser.add_argument("--target-title", action="append", default=None,
                         help="only act while the foreground title contains this text; repeatable")
+    parser.add_argument("--simulator", action="store_true",
+                        help="accept thin practice-simulator rings (not the in-game "
+                             "ring). The in-game path keeps its strict gates.")
     parser.add_argument("--no-tray", action="store_true",
                         help="run without the notification-area icon (debug use)")
     return parser
@@ -239,9 +249,19 @@ def main(argv=None):
 
     def reset_detection(reason):
         # Drop every cached sample so a paused/hidden detector cannot act on stale pixels.
-        nonlocal ring, sampler, region, zone, fired, unwrapped, last_angle
+        nonlocal ring, sampler, region, zone, fired, unwrapped, last_angle, qte_mode
+        nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_last_shot, wiggle_last_dir
+        qte_mode = "normal"
+        wiggle_history.clear()
+        wiggle_great_history.clear()
+        wiggle_state = "idle"
+        wiggle_state_at = 0.0
+        wiggle_side = None
+        wiggle_last_shot = None
+        wiggle_last_dir = 0
+        wiggle_angles.clear()
         zone_hist.clear()
-        nonlocal qte_key, speed, pending_fired, pointer_missing, missing_frames, last_need
+        nonlocal qte_key, speed, last_zone_mem, last_zone_mem_at, pending_fired, pointer_missing, missing_frames, last_need, swept_deg, next_zone_changed, last_press_at, width_hist
         ring = None
         sampler = None
         region = None
@@ -249,10 +269,12 @@ def main(argv=None):
         fired = False
         pending_fired = False
         qte_key = None
+        width_hist.clear()
         samples.clear()
         unwrapped = None
         last_angle = None
         speed = 0.0
+        swept_deg = 0.0
         pointer_missing = 0
         missing_frames = 0
         last_need = None
@@ -276,6 +298,20 @@ def main(argv=None):
     zone_hist = []
     hud_hits = 0
     repair_armed = False
+    # "normal" is the existing repair/medical Great checker. "struggle" is
+    # the hook-struggle path (wide white arc, no Great/Good distinction).
+    qte_mode = "normal"
+    wiggle_history = []
+    wiggle_great_history = []
+    wiggle_state = "idle"
+    wiggle_state_at = 0.0
+    wiggle_side = None
+    wiggle_successes = 0
+    wiggle_last_dir = 0
+    # Last actual SPACE event for the continuous Wiggle checks. It is kept
+    # separate from the single-shot qte_key/fired state.
+    wiggle_last_shot = None
+    wiggle_angles = []
 
     ring = None
     sampler = None
@@ -287,7 +323,16 @@ def main(argv=None):
     last_angle = None
     last_angle_change = None
     qte_key = None
+    # Remember the most recently handled zone for a short while, so a
+    # transient detector reset (pointer dropout / one bad ring frame) does
+    # not re-count the SAME physical skill check as a brand-new one.
+    last_zone_mem = None
+    last_zone_mem_at = 0.0
     speed = 0.0
+    swept_deg = 0.0
+    next_zone_changed = False
+    width_hist = []
+    last_press_at = None
     direction = [0]
     seen_qt = 0
     qte_width = 0.0
@@ -305,6 +350,13 @@ def main(argv=None):
     first_seen = None
     latency_ms = args.latency_ms
     press_log = []
+    bias_dir = 0          # last direction of systematic landing error
+    bias_run = 0          # consecutive presses biased that way
+    over_dir = 0          # direction of the last latency move
+    far_bias_dir = 0      # direction of persistent >15deg errors
+    far_bias_run = 0      # how many in a row
+    _far_override = False
+    over_run = 0          # how many moves went that same way
     # After a press we keep watching the needle. The game freezes it the
     # moment it accepts the key, so the first angle that stops changing IS
     # the true landing angle. That measured value (not a formula) is what
@@ -335,16 +387,187 @@ def main(argv=None):
         tray = tray_win.build_icon(control)
 
 
+    def handle_wiggle(dual, t_cap, now_mono):
+        """Run the carried-survivor Wiggle state machine.
+
+        Wiggle is continuous: one physical skill check ends when the game
+        freezes/reverses the pointer immediately after a successful press.
+        It must not reuse the one-shot qte_key/fired lock used by repairs.
+        """
+        nonlocal wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes
+        nonlocal wiggle_last_dir, wiggle_last_shot, wiggle_angles, last_press_at, hits, fired_qt
+        if sampler is None or raw is None:
+            return
+        angle = fast_geo.pointer_angle(
+            sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV)))
+        if angle is None:
+            if wiggle_state == "shot" and wiggle_last_shot is not None:
+                if t_cap - wiggle_last_shot["at"] >= 0.35 and wiggle_state == "shot":
+                    # A missing pointer after a press is expected when the game
+                    # briefly swaps/fades the overlay. Do not shoot again.
+                    wiggle_last_shot["settled"] = True
+            return
+
+        if wiggle_angles and abs((angle - wiggle_angles[-1][0] + 180.0) % 360.0 - 180.0) < 180.0:
+            step = (angle - wiggle_angles[-1][0] + 540.0) % 360.0 - 180.0
+            unwrapped = wiggle_angles[-1][1] + step
+        else:
+            unwrapped = float(angle)
+        wiggle_angles.append((float(angle), float(unwrapped)))
+        if len(wiggle_angles) > 20:
+            del wiggle_angles[0]
+
+        # The real direction comes from the last few samples. Never hard-code
+        # clockwise here: the pointer reverses after a successful check.
+        direction_now = 0
+        if len(wiggle_angles) >= 4:
+            span = wiggle_angles[-1][1] - wiggle_angles[0][1]
+            if abs(span) >= 12.0:
+                direction_now = -1 if span < 0 else 1
+                wiggle_last_dir = direction_now
+        if direction_now == 0:
+            direction_now = wiggle_last_dir
+
+        # Red is failure feedback, never a success zone. If the whole Good
+        # band turns red, wait for the normal white/blue frame again.
+        red = sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV))
+        red_ratio = float(red.sum()) / max(1.0, float(red.size))
+        # The pointer itself is red, so use angular coverage away from pointer.
+        red_bins = red.sum(axis=1) > 0
+        red_cover = float(red_bins.mean())
+        if red_cover > 0.55 and wiggle_state != "shot":
+            if wiggle_state != "blocked":
+                log("wiggle_failure_feedback")
+            wiggle_state = "blocked"
+            wiggle_state_at = t_cap
+            return
+
+        if wiggle_state == "shot":
+            # Wait for the successful press to reverse the pointer or for the
+            # check to be replaced. After a reversal, arm the opposite band.
+            if wiggle_last_shot is not None:
+                base_dir = wiggle_last_shot.get("dir", 0)
+                if direction_now != 0 and base_dir != 0 and direction_now != base_dir:
+                    wiggle_successes += 1
+                    wiggle_state = "armed"
+                    wiggle_state_at = t_cap
+                    wiggle_last_shot["settled"] = True
+                    wiggle_side = None
+                    log("wiggle_success", successes=wiggle_successes,
+                        direction=direction_now)
+                elif t_cap - wiggle_last_shot["at"] > 0.85:
+                    # The pointer may not be visible during the transition.
+                    wiggle_state = "armed"
+                    wiggle_state_at = t_cap
+                    wiggle_side = None
+            return
+
+        if t_cap - wiggle_state_at < 0.06:
+            return
+
+        # Select the nearest upcoming band on each side. Good is the outer
+        # success window; Great is the solid bright core when available.
+        bands = []
+        for side, good, great in zip(("right", "left"), dual["good"], dual["great"]):
+            if good is None:
+                continue
+            gs, ge = good
+            gw = (ge - gs) % 360.0
+            gc = (gs + gw / 2.0) % 360.0
+            if great is not None:
+                rs, re_ = great
+                rw = (re_ - rs) % 360.0
+                rc = (rs + rw / 2.0) % 360.0
+                aim = rc
+            else:
+                rc = None
+                rw = 0.0
+                aim = gc
+            if direction_now < 0:
+                ahead = (angle - aim) % 360.0
+            else:
+                ahead = (aim - angle) % 360.0
+            bands.append((ahead, side, aim, gc, gw, rc, rw))
+        if not bands:
+            return
+        # Avoid firing in the faint outline if a bright Great core exists.
+        # Prefer Great when it is stable, otherwise Good centre.
+        bands.sort(key=lambda b: b[0])
+        ahead, side, aim, gc, gw, rc, rw = bands[0]
+        # The success bands are shorter than the no-success arc. Only act when
+        # the next band is reachable on this frame; otherwise keep tracking.
+        if ahead > 150.0:
+            return
+        if wiggle_state == "blocked":
+            if t_cap - wiggle_state_at < 0.18:
+                return
+            wiggle_state = "armed"
+            wiggle_state_at = t_cap
+            wiggle_side = None
+            return
+        if wiggle_state != "armed" and wiggle_state != "rearm":
+            wiggle_state = "armed"
+            wiggle_state_at = t_cap
+        # Use the same capture/input latency model as the main loop. The
+        # indicator is a continuation of the same skill check, not a new wide
+        # hook-struggle arc, so keep the real latency rather than a fake rate.
+        rate = 327.0
+        wait_s = ahead / rate
+        if wait_s > 0.18:
+            return
+        # Fire only while the pointer is inside the Good band or exactly at
+        # its centre. This is the same safety rule as the recording analysis.
+        inside = (ahead <= max(8.0, gw / 2.0)) if rc is None else (ahead <= max(8.0, rw / 2.0))
+        if not inside:
+            return
+        if wiggle_last_shot is not None and (t_cap - wiggle_last_shot["at"]) < 0.35:
+            return
+        if input_win.is_allowed_foreground(target_processes, target_titles) is False:
+            return
+        # Stamp before the key event, exactly as the single-shot path does.
+        last_press_at = time.monotonic()
+        wiggle_state = "shot"
+        wiggle_state_at = t_cap
+        wiggle_side = side
+        wiggle_last_shot = {"at": t_cap, "dir": direction_now,
+                            "side": side, "aim": aim, "angle": angle,
+                            "settled": False}
+        hits += 1
+        fired_qt += 1
+        log("hit", mode="wiggle", side=side, angle=round(angle, 2),
+            aim=round(aim, 2), good=[round(gc, 1), round(gw, 1)],
+            great=None if rc is None else [round(rc, 1), round(rw, 1)],
+            direction=direction_now, key=args.key)
+        if args.dry_run:
+            print("DRY wiggle", side, round(angle, 1), round(aim, 1), flush=True)
+        else:
+            input_win.key_down(press_vk)
+            held = True
+            time.sleep(0.018)
+            input_win.key_up(press_vk)
+            held = False
+            last_press_at = time.monotonic()
+            if control is not None:
+                control.record_qte()
+
     def run_detector_session():
         nonlocal held, enabled, last_pause, next_scan, ring, sampler, region, zone
-        nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed
+        nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed, last_zone_mem, last_zone_mem_at, swept_deg, next_zone_changed, last_press_at
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
-        nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, zone_drift_run
+        nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, bias_dir, bias_run, over_dir, over_run, far_bias_dir, far_bias_run, _far_override, zone_drift_run
         nonlocal landing_probe
-        nonlocal hud_hits, repair_armed
+        nonlocal hud_hits, repair_armed, qte_mode, width_hist
+        nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes, wiggle_last_dir, wiggle_last_shot, wiggle_angles
         try:
             while True:
                 now = time.monotonic()
+                # Per-iteration capture state. The lock/search branch below may
+                # replace these with a preloaded centre crop.
+                preloaded = None
+                raw = None
+                gray = None
+                ox = oy = 0
+                t_cap = now
                 if args.seconds and now - started >= args.seconds:
                     break
                 if control is not None and control.stop_event.is_set():
@@ -388,9 +611,10 @@ def main(argv=None):
                     continue
     
 
-                # Hard gate: only act while the generator repair bar is on
-                # screen. Hook struggles, the killer red stain, the terror
-                # heartbeat and ordinary scenery never draw this bar.
+                # The bottom repair bar arms the normal repair/medical path.
+                # Its absence does NOT disarm hook-struggle detection: those
+                # checks have no such bar. The wide-arc branch below remains
+                # the only path allowed when repair_armed is false.
                 if args.repair_hud_min > 0:
                     hud_gray = cv2.cvtColor(
                         np.asarray(sct.grab(hud_region), dtype=np.uint8)[:, :, :3],
@@ -400,7 +624,10 @@ def main(argv=None):
                     # fraction of the strip, so scale the required pixel count
                     # by the strip area (4K needs ~4x the pixels of 1080p).
                     strip_area = max(1, hud_region["width"] * hud_region["height"])
-                    scaled = int(strip_area * 0.00095)
+                    # v17: 0.00095 -> 0.00066 (~180 px on 4K). A dim or partly
+                    # occluded repair bar used to leave the detector unarmed, so a real
+                    # skill check was ignored entirely.
+                    scaled = int(strip_area * 0.00066)
                     hud_need = scaled if args.repair_hud_min == 1200 else args.repair_hud_min
                     hud_need = max(120, hud_need)
                 else:
@@ -415,17 +642,19 @@ def main(argv=None):
                         repair_armed = False
                 else:
                     repair_armed = True
-                if not repair_armed:
-                    if zone_hist or ring is not None:
-                        reset_detection("no_repair_hud")
-                    if now - last_stat_log >= 3.0:
-                        last_stat_log = now
-                        log("stats", seen_qte=seen_qt, hits=hits,
-                            fired_qte=fired_qt, repair=False, hud_score=hud_score)
-                    time.sleep(1 / 240)
-                    continue
+                # Do not bail out just because the bottom repair bar is
+                # absent: hook-struggle checks have no such bar. The mode
+                # decision below is strict: without repair_armed only the
+                # dedicated wide-arc path is allowed to produce a zone.
+                if not repair_armed and now - last_stat_log >= 3.0:
+                    last_stat_log = now
+                    log("stats", seen_qte=seen_qt, hits=hits,
+                        fired_qte=fired_qt, repair=False, hud_score=hud_score,
+                        mode=qte_mode)
 
-                preloaded = None
+                if preloaded is not None:
+                    raw, gray, ox, oy = preloaded
+                    t_cap = time.monotonic()
                 if ring is None and learned_ring is not None:
                     cx, cy, radius = learned_ring
                     locked_source = "learned"
@@ -450,30 +679,76 @@ def main(argv=None):
                     cx, cy, radius = base_cx, base_cy, base_r
                     hint = max(40.0, base_r)
                     found = None
+                    locked_source = "constant"
+                    locked_score = None
                     if not args.autolocate_ring:
                         # Use the measured constant position and prove it on
                         # this frame before trusting it. 0.40 contrast floor
                         # separates a real check (0.6-0.85) from scenery
                         # (0.15-0.25).
-                        half = int(radius * 1.45) + 20
+                        # Grab a wider centre crop than the in-game ring needs.
+                        # Third-party simulators draw the ring larger, and the
+                        # auto-locate fallback has to be able to see that whole
+                        # ring; with the old 1.45x crop the search window cut
+                        # the ring off and nothing was ever locked.
+                        half = int(max(radius * 1.45, radius * 2.2)) + 20
                         gcx = monitor["left"] + cx
                         gcy = monitor["top"] + cy
                         region, ox, oy = region_for(monitor, gcx, gcy, half)
                         raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
                         gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
                         mv = fast_geo.verify_ring(gray, gcx - ox, gcy - oy, radius)
-                        if mv is None or mv[3] < 0.40:
-                            if now - last_stat_log >= 3.0:
-                                last_stat_log = now
-                                log("stats", seen_qte=seen_qt, hits=hits,
-                                    fired_qte=fired_qt, repair=True,
-                                    ring_ok=False, cx=round(cx, 1),
-                                    cy=round(cy, 1), radius=round(radius, 1),
-                                    contrast=None if mv is None else round(mv[3], 3))
-                            time.sleep(1 / 240)
-                            continue
-                        locked_source = "constant"
-                        locked_score = round(float(mv[3]), 3)
+                        if args.simulator and (mv is None or mv[3] < 0.40):
+                            # The constant in-game geometry did not verify on
+                            # this frame. Third-party practice simulators draw
+                            # the ring at a larger radius (~1.16x the in-game
+                            # 0.0597H), so the fixed-radius sample lands off
+                            # the band and contrast collapses. Fall back to
+                            # locating the ring inside this centre crop, then
+                            # re-prove it with the same contrast gate. A real
+                            # skill check is required: random scenery still
+                            # fails the re-check and nothing is pressed.
+                            found_auto = ring_finder.find_center_ring(
+                                gray,
+                                cv2.cvtColor(raw, cv2.COLOR_BGR2HSV),
+                                gcx - ox, gcy - oy, radius,
+                                search_scale=0.5,
+                                window_side=int(min(gray.shape[0], gray.shape[1])),
+                            )
+                            if found_auto is not None:
+                                acx, acy, arad, ascore = found_auto
+                                amv = fast_geo.verify_ring(gray, acx, acy, arad)
+                                # Require a real band at the located radius.
+                                # 0.30 of the circumference is enough for the
+                                # thin simulator ring; the in-game path never
+                                # reaches this branch because its constant
+                                # geometry already verifies at 0.40+.
+                                if amv is not None and amv[3] >= 0.12 and amv[0] >= 0.25:
+                                    locked_source = "auto"
+                                    locked_score = round(float(amv[3]), 3)
+                                    cx = acx + ox - monitor["left"]
+                                    cy = acy + oy - monitor["top"]
+                                    radius = arad
+                                    mv = amv
+                            if locked_source != "auto" and (mv is None or mv[3] < 0.40):
+                                if now - last_stat_log >= 3.0:
+                                    last_stat_log = now
+                                    log("stats", seen_qte=seen_qt, hits=hits,
+                                        fired_qte=fired_qt, repair=True,
+                                        ring_ok=False, cx=round(cx, 1),
+                                        cy=round(cy, 1), radius=round(radius, 1),
+                                        contrast=None if mv is None else round(mv[3], 3))
+                                time.sleep(1 / 240)
+                                continue
+                            locked_source = locked_source if locked_source == "auto" else "constant"
+                            locked_score = round(float(mv[3]), 3)
+                        # Re-derive the sampling origin from the FINAL cx/cy.
+                        # The auto-locate fallback above moves the ring centre,
+                        # but the old code still built the sampler from the
+                        # pre-locate gcx/gcy, so the polar samples missed the
+                        # band and every frame failed verification.
+                        gcx = monitor["left"] + cx
+                        gcy = monitor["top"] + cy
                         sampler = fast_geo.PolarSampler(
                             gcx - ox, gcy - oy, radius,
                             shape=(raw.shape[0], raw.shape[1]))
@@ -560,20 +835,22 @@ def main(argv=None):
                     log("locked", cx=round(cx, 1), cy=round(cy, 1),
                         radius=round(radius, 1), source=locked_source,
                         score=locked_score)
-                if preloaded is not None:
-                    raw, gray, ox, oy = preloaded
-                else:
+                if raw is None:
                     if region is None:
                         half = int(radius * 1.45) + 20
                         gcx = monitor["left"] + cx
                         gcy = monitor["top"] + cy
                         region, ox, oy = region_for(monitor, gcx, gcy, half)
+                    grab_started = time.monotonic()
                     raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
+                    # The screenshot represents a frame delivered during
+                    # mss.grab(), not necessarily at its completion. Midpoint
+                    # timing removes the periodic 250-400 deg/s illusion seen
+                    # on a page that is actually rotating at 327 deg/s.
+                    t_cap = (grab_started + time.monotonic()) * 0.5
                     gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
-                # Timestamp the capture itself, before grayscale/zone math.
-                # Using a timestamp after all processing adds a variable 5-20 ms
-                # bias to every predicted landing.
-                t_cap = time.monotonic()
+                if 'preloaded' in locals() and preloaded is not None:
+                    preloaded = None
                 if args.debug_frames and len(samples) < 40:
                     debug_dir = Path(args.debug_frames)
                     debug_dir.mkdir(parents=True, exist_ok=True)
@@ -582,7 +859,35 @@ def main(argv=None):
                     check_cx = (monitor["left"] + ring[0]) - ox
                     check_cy = (monitor["top"] + ring[1]) - oy
                     verified = fast_geo.verify_ring(gray, check_cx, check_cy, ring[2])
-                    if verified is None or verified[3] < 0.40:
+                    # The in-game ring is a thick bright band (contrast
+                    # 0.6-0.85), so 0.40 keeps scenery out. Third-party
+                    # practice simulators draw a thinner ring (contrast
+                    # ~0.22) at a noticeably different radius; for those we
+                    # accept a lower floor. Any radius close to the measured
+                    # in-game constant keeps the original strict gate.
+                    _base_r = fast_geo.ring_origin(monitor)[2]
+                    # Simulators draw a thin ring: measured contrast 0.18-0.24.
+                    # 0.15 keeps them locked while the strict 0.40 in-game gate
+                    # is untouched for the real radius.
+                    # Simulator geometry can land within a few percent of the
+                    # in-game radius (measured 91.2 vs 95.5 px here) while still
+                    # being a thin ring. Decide by the shape of the verification
+                    # instead of the radius delta: a real in-game check reaches
+                    # 0.40+ contrast, a thin simulator ring peaks around 0.30.
+                    # v17: relax the in-game contrast floor from 0.40 to 0.30, and
+                    # additionally accept a frame whose band coverage is strong (peak
+                    # >= 0.50) even when the inner/outer rings are bright and depress
+                    # the contrast value. The 0.594/0.186 samples dropped mid-check had
+                    # 59% band coverage: a real ring, wrongly rejected.
+                    ring_gate = 0.15 if args.simulator else 0.30
+                    if verified is None:
+                        ring_ok = False
+                    elif args.simulator:
+                        ring_ok = verified[3] >= ring_gate
+                    else:
+                        ring_ok = (verified[3] >= ring_gate
+                                   or (verified[0] >= 0.50 and verified[3] >= 0.15))
+                    if not ring_ok:
                         # No live skill-check here. This is completely normal:
                         # most of the time there is no QTE on screen. Drop only
                         # the per-QTE state and keep the learned screen geometry
@@ -600,6 +905,8 @@ def main(argv=None):
                         speed = 0.0
                         qte_key = None
                         pending_fired = False
+                        if qte_mode != "wiggle":
+                            qte_mode = "normal"
                         missing_frames += 1
                         if now - last_stat_log >= 3.0:
                             last_stat_log = now
@@ -616,27 +923,98 @@ def main(argv=None):
                     time.sleep(0.05)
                     continue
     
+                if sampler is None or not sampler.valid(gray.shape):
+                    # Defensive: the learned-geometry branch can leave sampler unset
+                    # for one iteration. Touching it here raised AttributeError and
+                    # restarted the whole detector session.
+                    reset_detection("sampler_unset")
+                    time.sleep(0.02)
+                    continue
+                try:
+                    good_hist = sampler.thickness(gray, 140)
+                    great_hist = sampler.thickness(gray, 205)
+                except Exception as exc:
+                    log("wiggle_thickness_error", error=repr(exc))
+                    good_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
+                    great_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
                 zone_hist.append(sampler.thickness(gray))
                 if len(zone_hist) > 12:
                     del zone_hist[0]
+                wiggle_history.append(good_hist)
+                wiggle_great_history.append(great_hist)
+                if len(wiggle_history) > 8:
+                    del wiggle_history[0]
+                if len(wiggle_great_history) > 8:
+                    del wiggle_great_history[0]
                 # find_zone_stable needs six frames. A real QTE remains visible
                 # across all of them; requiring that naturally rejects isolated
                 # scenery edges. If the ring is still verified but a frame is
                 # temporarily ambiguous, just wait instead of tearing down the
                 # ring/sampler and restarting the six-frame accumulator.
                 found_zone = fast_geo.find_zone_stable(zone_hist)
+                wide_zone = None
+                dual_zone = None
+                if qte_mode != "wiggle":
+                    # Carried-survivor Wiggle checks are the only in-game
+                    # checks with TWO opposing success bands.
+                    try:
+                        dual_zone = fast_geo.find_dual_zone_stable(
+                            wiggle_history, wiggle_great_history)
+                    except Exception as exc:
+                        log("wiggle_detect_error", error=repr(exc))
+                        dual_zone = None
+                    if dual_zone is not None:
+                        found_zone = None
+                        qte_mode = "wiggle"
+                # Wiggle has priority over the repair/medical HUD. The
+                # carried-survivor screen also draws a bottom bar in some
+                # recordings; seeing that bar must not hide the two opposing
+                # Wiggle success bands.
+                if qte_mode != "wiggle" and not repair_armed:
+                    # Hook struggles are a distinct UI: no bottom progress
+                    # bar, and a single wide white success arc. Require BOTH
+                    # here, before any zone is tracked, so a normal Great
+                    # arc without its HUD cannot leak into this path.
+                    wide_zone = fast_geo.find_wide_zone_stable(zone_hist)
+                    if wide_zone is not None:
+                        found_zone = (wide_zone[0], wide_zone[1])
+                        qte_mode = "struggle"
+                    else:
+                        found_zone = None
+                        qte_mode = "normal"
+                # Keep the width provenance separate from the normal Great
+                # path. A stale narrow width must never be paired with a newly
+                # detected wide arc (or vice versa).
+                width_key = None if found_zone is None else (
+                    qte_mode, round(found_zone[0], 1), round(found_zone[1], 1))
+                if width_key is not None and (not width_hist
+                                              or width_hist[-1][0] != width_key):
+                    width_hist = [(width_key, (found_zone[1] - found_zone[0]) % 360.0)]
                 if now - last_stat_log >= 3.0:
                     last_stat_log = now
                     log("stats", seen_qte=seen_qt, hits=hits, fired_qte=fired_qt,
                         radius=None if ring is None else round(ring[2], 1),
                         zone=None if found_zone is None else [round(found_zone[0], 1),
                                                               round(found_zone[1], 1)],
-                        samples=len(samples), hist=len(zone_hist),
-                        confirm=zone_confirm, missing=missing_frames,
-                        angle=None if ('angle' not in locals() or angle is None) else round(angle, 1),
-                        speed=round(speed, 1), qte_key=qte_key)
-                if found_zone is None and last_zone is not None and missing_frames < 3:
+                        samples=len(samples))
+                # Do not reuse a stale narrow zone after the repair HUD
+                # disappears. During a hook struggle only a freshly measured
+                # wide arc may be used.
+                if (found_zone is None and last_zone is not None
+                        and missing_frames < 3 and repair_armed):
                     found_zone = last_zone
+                if qte_mode == "wiggle":
+                    # Completely separate from the single-zone path: two
+                    # Opposite Good/Great bands, continuous checks, and a
+                    # direction that may reverse after every successful press.
+                    if dual_zone is None:
+                        # Detection may flicker on a red/failure frame. Keep
+                        # the Wiggle state alive and re-detect on the next
+                        # stable white frame instead of falling into the
+                        # one-shot path.
+                        continue
+                    handle_wiggle(dual_zone, t_cap, now)
+                    continue
                 if found_zone is None:
                     # During the first five frames the history is intentionally
                     # incomplete. Keep sampling; do not reset the ring or the
@@ -677,6 +1055,17 @@ def main(argv=None):
                 zone = found_zone
                 last_zone = zone
                 width = (zone[1] - zone[0]) % 360.0
+                # A single frame can under-measure the arc (seen as width 3.0
+                # while the same check measures 7-9). Keep a short median so
+                # the aim point and half-width are not thrown off by it.
+                if width_hist and width_hist[-1][0] != width_key:
+                    width_hist.clear()
+                width_hist.append((width_key, width))
+                if len(width_hist) > 8:
+                    del width_hist[0]
+                _same = [w for k, w in width_hist if k == width_key]
+                if len(_same) >= 3:
+                    width = float(np.median(_same))
                 if previous_zone is not None:
                     drift_prev = abs(((zone[0] - previous_zone[0] + 180.0) % 360.0) - 180.0)
                     if drift_prev > 30.0:
@@ -687,29 +1076,85 @@ def main(argv=None):
                 if first_seen is None:
                     first_seen = t_cap
                 zone_confirm += 1
+                if qte_mode == "struggle" and zone_confirm < 6:
+                    # A struggle white arc is static across the whole check.
+                    # Require six consecutive wide-arc measurements so a
+                    # transient scenery edge can never get as far as SPACE.
+                    continue
                 if qte_key is None:
                     qte_key = (zone[0], zone[1])
-                    seen_qt += 1
+                    # Do not double-count one physical check just because a transient
+                    # reset (pointer dropout / one rejected ring frame) happened to
+                    # clear qte_key. If the same zone reappears within 0.6 s, reuse it.
+                    _same_zone = (last_zone_mem is not None
+                                  and (t_cap - last_zone_mem_at) < 0.6
+                                  and abs(((zone[0] - last_zone_mem[0] + 180.0) % 360.0) - 180.0) < 8.0)
+                    if not _same_zone:
+                        seen_qt += 1
                     pending_fired = False
+                    # Remember this zone AFTER the decision, so the next call can tell
+                    # whether the same check reappeared after a transient reset.
+                    last_zone_mem = (zone[0], zone[1])
+                    last_zone_mem_at = t_cap
                     zone_drift_run = 0
-                else:
                     drift = abs(((zone[0] - qte_key[0] + 180.0) % 360.0) - 180.0)
                     zone_drift_run = zone_drift_run + 1 if drift > 25.0 else 0
-                    if zone_drift_run >= 3:
-                        if not pending_fired:
-                            log("missed_qte", reason="new_zone",
-                                drift=round(drift, 1), run=zone_drift_run)
+                    # A resolved QTE leaves the screen for a while before the
+                    # next one. A zone shift within the same continuous ring
+                    # run is rendering jitter / another arc candidate, not a
+                    # new skill check. Treating it as new cleared speed samples
+                    # and caused real "no press" rounds after a successful hit.
+                    ring_age = t_cap - first_seen if first_seen is not None else 0.0
+                    # Ring continuity alone is not sufficient: the normal
+                    # renderer briefly exposes a second bright candidate in
+                    # the same run. Require BOTH sustained drift and evidence
+                    # that the prior target has already been consumed.
+                    if zone_drift_run >= 5 and ring_age >= 0.45:
+                        # This is a genuinely new check. Do not emit a
+                        # missed_qte for it: the previous check may already
+                        # have been pressed successfully. Reset only the
+                        # detection state so the next QTE starts cleanly.
                         qte_key = (zone[0], zone[1])
                         seen_qt += 1
                         pending_fired = False
+                        fired = False
                         zone_drift_run = 0
-                        samples.clear()
-                        unwrapped = None
-                        last_angle = None
-                        speed = 0.0
+                        width_hist.clear()
+                        # Keep the needle-rate samples across a target change:
+                        # the needle rotates at a constant rate, so the fit is
+                        # still valid. Clearing them forced a fresh 6-frame
+                        # warm-up plus smoothing for every check, and on a
+                        # continuous simulator (ring never leaves the screen)
+                        # that warm-up consumed most of the window and most
+                        # checks were never pressed at all.
+                        swept_deg = 0.0
+                        next_zone_changed = True
+                        first_seen = t_cap
+                        landing_probe = None
                     else:
-                        qte_key = (zone[0], zone[1])
+                        # Keep the original bounds. Updating qte_key on every
+                        # one- or two-frame fluctuation defeated the debounce.
+                        pass
     
+                # Watchdog: a real skill check lasts only a few seconds. If a target has
+                # been tracked this long without a press, record it - otherwise a missed
+                # check leaves no trace in the log at all and cannot be diagnosed.
+                if (first_seen is not None and qte_key is not None and not pending_fired
+                        and (t_cap - first_seen) >= 1.5):
+                    log("check_not_pressed",
+                        age_s=round(t_cap - first_seen, 2),
+                        zone=[round(zone[0], 1), round(zone[1], 1)] if zone else None,
+                        angle=None if angle is None else round(angle, 1),
+                        speed=round(speed, 1), samples=len(samples),
+                        need=None if last_need is None else round(last_need, 1),
+                        armed=repair_armed)
+                    first_seen = t_cap          # do not repeat the same warning
+                
+                # The ring can be torn down earlier in this same iteration
+                # (e.g. a one-frame red-pointer dropout). Never dereference a
+                # stale sampler; simply start a fresh detection cycle.
+                if sampler is None:
+                    continue
                 angle = fast_geo.pointer_angle(
                     sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV))
                 )
@@ -737,22 +1182,125 @@ def main(argv=None):
                             landing_probe["still"] = 0
                         landing_probe["last"] = angle
                         landing_probe["frames"] += 1
-                        if landing_probe["still"] >= 2:
+                        # One physical SPACE press must adjust latency exactly
+                        # once. The same frozen angle can remain stable across
+                        # the next capture; the old path logged counted_qte
+                        # repeatedly and pushed latency to 72/162 ms, which then
+                        # corrupted every following Great-check prediction.
+                        if landing_probe["still"] >= 2 and not landing_probe.get("counted"):
+                            landing_probe["counted"] = True
                             aim_p = landing_probe["aim"]
                             landed = float(angle)
                             err = ((landed - aim_p + 180.0) % 360.0) - 180.0
-                            adjust = max(-45.0, min(45.0,
-                                -err / max(80.0, landing_probe["rate"]) * 1000.0))
-                            latency_ms = max(50.0, min(240.0, latency_ms + adjust))
-                            press_log.append(round(err, 1))
-                            if len(press_log) > 8:
-                                del press_log[0]
+                            # A landing error past 15 deg almost always means the player pressed
+                            # SPACE themselves and the game consumed the check first (self-error
+                            # stays inside ~7 deg). Skip learning for that one press.
+                            #
+                            # But never let this starve the adaptor: if big same-direction errors
+                            # keep arriving, the latency estimate itself is wrong (wrong screen,
+                            # wrong frame rate). After 4 in a row, learn from them instead.
+                            if abs(err) > 15.0:
+                                far_dir = 1 if err > 0 else -1
+                                if far_dir == far_bias_dir:
+                                    far_bias_run += 1
+                                else:
+                                    far_bias_dir = far_dir
+                                    far_bias_run = 1
+                                if far_bias_run < 3:
+                                    adjust = 0.0
+                                    log("skip_learning", reason="landing_far_off",
+                                        offset_deg=round(err, 1), aim=round(aim_p, 2),
+                                        landing=round(landed, 2), latency_ms=round(latency_ms, 1),
+                                        run=far_bias_run)
+                                else:
+                                    log("learning_despite_far", offset_deg=round(err, 1), run=far_bias_run)
+                                    far_bias_run = 0
+                                    far_bias_dir = 0
+                                    # fall through to the normal learning branch below
+                                    _far_override = True
+                            else:
+                                far_bias_dir = 0
+                                far_bias_run = 0
+                                _far_override = False
+                            if (not _far_override) and (abs(err) > 15.0):
+                                adjust = 0.0
+                            elif 255.0 <= landing_probe["rate"] <= 420.0:
+                                adjust = max(-45.0, min(45.0,
+                                    -err / max(80.0, landing_probe["rate"]) * 1000.0))
+                                # Allow a wider band: a 30-45 ms per-press
+                                # correction must be able to converge on slower
+                                # capture/input paths (browser-hosted simulators
+                                # land ~40 ms later than the game).
+                                # Do not chase a single outlier. One 12-degree
+                                # Latency adaptation.
+                                #   * Nothing moves while the median error stays inside the 2 deg
+                                #     dead-band, so a well-centred run does not oscillate.
+                                #   * A persistent error larger than 8 deg is corrected at once:
+                                #     waiting for 4 identical presses wasted the first 6 checks of a
+                                #     match (measured: 115 ms start vs 135 ms true needed 11 presses).
+                                #   * Smaller errors need 3 same-direction presses before acting.
+                                #   * Overshoot guard: once latency has moved the same way 3 times in a
+                                #     row, stop pushing and let the median settle. Without it a wrong
+                                #     start drove 115 -> 169 ms and sailed past the correct value.
+                                press_log.append(round(err, 1))
+                                if len(press_log) > 8:
+                                    del press_log[0]
+                                med_err = float(np.median(press_log))
+                                if abs(med_err) <= 2.0:
+                                    adjust = 0.0
+                                    bias_dir = 0
+                                    bias_run = 0
+                                    over_dir = 0
+                                    over_run = 0
+                                else:
+                                    direction_now = 1 if med_err > 0 else -1
+                                    if direction_now == bias_dir:
+                                        bias_run += 1
+                                    else:
+                                        bias_dir = direction_now
+                                        bias_run = 1
+                                    large = abs(med_err) > 8.0
+                                    if large or bias_run >= 3:
+                                        target = latency_ms - med_err / max(80.0, landing_probe["rate"]) * 1000.0
+                                        move = target - latency_ms
+                                        move_dir = 1 if move > 0 else -1
+                                        if move_dir == over_dir:
+                                            over_run += 1
+                                        else:
+                                            over_dir = move_dir
+                                            over_run = 1
+                                        if over_run > 3:
+                                            adjust = 0.0
+                                        else:
+                                            gain = 0.6 if large else 0.35
+                                            adjust = max(-25.0, min(25.0, move * gain))
+                                            latency_ms = max(0.0, min(320.0, latency_ms + adjust))
+                                    else:
+                                        adjust = 0.0
+                            else:
+                                adjust = 0.0
                             log("counted_qte",
                                 count=control.qte_count if control is not None else hits,
                                 landing=round(landed, 2),
                                 aim=round(aim_p, 2),
                                 offset_deg=round(err, 1),
                                 adjust_ms=round(adjust, 1),
+                                latency_ms=round(latency_ms, 1))
+                            # Human-readable one-line verdict: was this press
+                            # inside the Great arc, and by how much did it miss?
+                            _hw = float(landing_probe.get("half_width") or 0.0)
+                            _mode = landing_probe.get("mode", "normal")
+                            if _mode == "struggle":
+                                _verdict = "STRUGGLE-OK" if _hw > 0 and abs(err) <= _hw else "MISS"
+                            else:
+                                _verdict = "GREAT" if _hw > 0 and abs(err) <= _hw else "MISS"
+                            log("press_result",
+                                mode=_mode,
+                                aim=round(aim_p, 2),
+                                landing=round(landed, 2),
+                                offset=round(err, 1),
+                                half_width=round(_hw, 1),
+                                verdict=_verdict,
                                 latency_ms=round(latency_ms, 1))
                             landing_probe = None
                     pointer_missing += 1
@@ -778,6 +1326,12 @@ def main(argv=None):
                         ring = None
                         sampler = None
                         region = None
+                        # The teardown above invalidates sampler for this
+                        # iteration as well. Continuing used to touch
+                        # sampler.red_mask on the next frame and raise, which
+                        # restarted the whole detector and silently skipped
+                        # the following skill check.
+                        continue
                     continue
                 pointer_missing = 0
     
@@ -816,6 +1370,10 @@ def main(argv=None):
                 step = (angle - last_angle + 540.0) % 360.0 - 180.0
                 unwrapped += step
                 last_angle = float(angle)
+                # Total angular travel since this target was acquired. On a
+                # continuous simulator the ring never disappears, so a full
+                # revolution is the cue that a fresh check has begun.
+                swept_deg += abs(step)
                 # Decide the rotation direction from accumulated travel, not
                 # from a single frame. One noisy sample used to flip the sign,
                 # after which every press was computed almost a full turn off.
@@ -884,29 +1442,23 @@ def main(argv=None):
                                 direction[0] = -1
                             else:
                                 direction[0] = -1 if (samples[-1][1] - samples[0][1]) < 0 else 1
-                key = (zone[0], zone[1])
+                # Zone identity is owned by the debounced tracker above
+                # (zone_drift_run >= 5 plus ring_age). A second, older
+                # single-frame drift check used to live here and re-classified
+                # one-frame brightness jitter as a brand-new QTE: it cleared the
+                # needle-rate samples each time, so the following checks had no
+                # usable speed and were never pressed. Removed.
                 if qte_key is None:
+                    key = (zone[0], zone[1])
                     qte_key = key
                     seen_qt += 1
                     pending_fired = False
-                else:
-                    drift = abs(((key[0] - qte_key[0] + 180.0) % 360.0) - 180.0)
-                    if drift > 25.0:
-                        if not pending_fired:
-                            log("missed_qte", reason="new_zone")
-                        qte_key = key
-                        seen_qt += 1
-                        pending_fired = False
-                        samples.clear()
-                        unwrapped = None
-                        last_angle = None
-                        speed = 0.0
-                    elif drift > 3.0:
-                        # same zone jittering: refresh the bounds, keep the fit
-                        qte_key = key
     
                 width = (zone[1] - zone[0]) % 360.0
-                if not 4.0 <= width <= 45.0:
+                if qte_mode == "struggle":
+                    if not 30.0 <= width <= 75.0:
+                        continue
+                elif not 4.0 <= width <= 45.0:
                     continue
                 if zone_confirm < 2:
                     continue
@@ -925,7 +1477,15 @@ def main(argv=None):
                 # and forth, so its robust slope collapses to ~250 deg/s. That
                 # difference is what keeps this tool from pressing space on the
                 # struggle check, the red stain or the terror heartbeat.
-                if args.min_needle_rate > 0.0 and speed < args.min_needle_rate:
+                if qte_mode == "struggle":
+                    # Hook struggles rotate at the same measured 327 deg/s as
+                    # repair checks. Require a tight band around that value so
+                    # a broad arc from scenery or another check cannot trigger.
+                    if not (300.0 <= speed <= 355.0):
+                        continue
+                    if direction[0] >= 0:
+                        continue
+                elif args.min_needle_rate > 0.0 and speed < args.min_needle_rate:
                     continue
                 # Clamp a bad fit so it cannot throw the landing point outside
                 # the Great arc.
@@ -937,33 +1497,37 @@ def main(argv=None):
                 # rate makes wait_ms too short, so every press lands late in
                 # Good. Use a slightly conservative rate for scheduling; the
                 # rate bound still admits real Hyperfocus checks up to 406.
-                if speed >= 150.0:
-                    rate = min(max(speed, 255.0), 420.0)
-                elif args.fixed_rate > 0.0:
-                    rate = args.fixed_rate
+                # Classification uses the measured slope above. Prediction
+                # must not: a noisy 6-20 frame slope can shift the landing
+                # point by 10-20 degrees and cause an early MISS at 60 FPS.
+                # Repair checks rotate at a stable 327 deg/s. Permit a bounded
+                # Hyperfocus increase only when the measured rate is sustained
+                # higher than that baseline.
+                measured_speed = speed
+                if qte_mode == "struggle":
+                    # Hook struggle was measured at 327 deg/s in all five
+                    # target checks. Do not inherit Hyperfocus's faster
+                    # scheduling here; this path has a different game rule.
+                    rate = 327.0
+                elif measured_speed >= 355.0:
+                    rate = min(406.0, max(327.0, measured_speed))
                 else:
-                    rate = 342.86
+                    rate = 327.0
                 centre = (zone[0] + width / 2.0) % 360.0
 
-                # --- Aim at the TRAILING edge of the Great arc ----------------
-                # The three zones are laid out along the needle's travel as
-                #     failure -> GREAT -> GOOD -> failure
-                # so the Good band sits on the side the needle EXITS the Great
-                # arc. Measured on 9 recorded 4K checks the dim Good band was
-                # always at -10..-45 deg while +10..+45 deg was empty.
+                # Aim at the GEOMETRIC CENTRE of the Great arc.
                 #
-                # Consequence: pressing slightly EARLY lands in the failure
-                # zone (bad), pressing slightly LATE merely drops into Good
-                # (a safe normal success). The risk is therefore asymmetric,
-                # and aiming at the geometric centre squanders half of the
-                # useful margin. Bias the aim toward the exit edge instead:
-                # this roughly doubles the tolerable early error while still
-                # keeping the nominal landing inside the Great arc.
-                # Aim at the geometric centre. The earlier exit-edge bias
-                # was based on a symmetric timing assumption, but both the
-                # bench and the real logs showed the actual landing is later
-                # than aimed (capture + key dispatch cost). Edge bias then
-                # pushed a late press straight into Good.
+                # Old behaviour aimed 1.5 deg inside the exit edge, reasoning that a
+                # late press falls into Good while an early one fails. But measurement
+                # on all 27 recorded presses showed the real landing sits ~4.2 deg
+                # toward the exit from centre - i.e. the aim was already 3.9 deg past
+                # centre, leaving only ~1.2 deg of margin before Good. 19 of 27 were
+                # within 3-5 deg of centre and 5 were past 5 deg: almost every press
+                # was skimming the exit edge.
+                #
+                # Centre restores a symmetric +-5.4 deg margin, which is strictly
+                # better because the observed error distribution is roughly symmetric
+                # around the aim, not biased early.
                 if direction[0] == 0:
                     continue
                 aim = centre
@@ -974,6 +1538,14 @@ def main(argv=None):
                     need = (aim - angle) % 360.0
                 wait_s = need / rate
                 last_need = need
+                # For the wide struggle arc, the current pointer may already
+                # be safely inside the trailing half of the white band. In
+                # that case, fire on this frame instead of extrapolating to
+                # the centre through a 25-fps jump. When it is still far from
+                # the band, use the normal centre prediction.
+                struggle_now = (qte_mode == "struggle" and
+                                direction[0] < 0 and
+                                ((aim - angle) % 360.0) <= width * 0.38)
                 horizon = latency_ms / 1000.0
                 half_s = (width / 2.0) / rate * args.zone_scale
                 # The measured angle belongs to the frame that produced it, not
@@ -988,8 +1560,59 @@ def main(argv=None):
                     log("frame", angle=round(angle,2), zs=round(zone[0],1), ze=round(zone[1],1),
                         width=round(width,1), need=round(need,1), rate=round(rate,1),
                         wait_ms=round(wait_s*1000,2), fired=fired)
-                fire_at = t_angle + wait_s - horizon
-                now2 = time.monotonic()
+                if struggle_now:
+                    fire_at = now2 = time.monotonic()
+                else:
+                    fire_at = t_angle + wait_s - horizon
+                    now2 = time.monotonic()
+                # A fired flag belongs only to the current skill-check run.
+                # If enough time has passed while the ring is continuously
+                # visible, this must be a new chance rather than permanently
+                # suppressing input for the rest of the run.
+                if fired and first_seen is not None and (t_cap - first_seen) >= 0.85:
+                    fired = False
+                # Continuous-simulator re-arm: when the ring never leaves the
+                # screen, one full revolution of the needle means the game has
+                # started the next skill check. In the real game the ring
+                # vanishes between checks, so this never fires there.
+                # A full revolution is only meaningful when the ring really
+                # stayed on screen the whole time. After a real press the game
+                # freezes the needle for a moment; counting that frozen period
+                # as "swept" manufactured a second press on the same check
+                # (seen as hits=33 for 30 rounds). Require fresh angular motion,
+                # not just elapsed sweep, before re-arming this way.
+                # In simulator mode the ring never disappears, so re-arm only
+                # when the target zone actually changed (a new skill check) or
+                # a full revolution has passed AND the needle kept moving.
+                # In game mode the ring vanishes between checks, so the normal
+                # path below already handles it and this never fires.
+                if pending_fired and args.simulator:
+                    # A new simulator check must be BOTH a different target
+                    # zone AND at least a short delay after our own press.
+                    # Re-arming on the zone flag alone fired twice 2-15 ms
+                    # apart, because the zone bounds twitch right after the
+                    # press while the ring is still the same check.
+                    _since_press = t_cap - (landing_probe["t_press"] if landing_probe else t_cap)
+                    if next_zone_changed and last_press_at is not None and (t_cap - last_press_at) >= 0.35:
+                        pending_fired = False
+                        fired = False
+                        swept_deg = 0.0
+                        next_zone_changed = False
+                    elif swept_deg >= 330.0 and speed >= 150.0 and abs(step) >= 0.5:
+                        pending_fired = False
+                        fired = False
+                        swept_deg = 0.0
+                        next_zone_changed = False
+                # Never plan a second shot at the same physical target. The
+                # first press freezes/removes the needle; re-planning from the
+                # same qte_key produced the observed 8-11 degree early miss.
+                # Hard safety net: two SPACE presses closer than 350 ms are
+                # always the same physical check. The second one used to overwrite
+                # a correct landing with a MISS.
+                if last_press_at is not None and (time.monotonic() - last_press_at) < 0.35:
+                    continue
+                if pending_fired:
+                    continue
 
                 # --- Never-miss arming window ---------------------------------
                 # The Great arc is often only ~10 deg wide. At ~320 deg/s that
@@ -1004,20 +1627,57 @@ def main(argv=None):
                 # side. Bench results showed this presses while the needle is
                 # still 15-25 degrees before the zone. Only the late side needs
                 # one-frame slack to avoid skipping the narrow Great arc.
-                if fire_at - now2 > 0.006:
+                # At 60 Hz, the next capture arrives about one frame later.
+                # If fire_at is within that next frame, schedule now and sleep
+                # precisely to fire_at. A half-frame cutoff skipped the QTE in
+                # real-recording replay whenever the estimate fell 8-20 ms
+                # ahead, which is exactly the interval the next frame closes.
+                if fire_at - now2 > frame_s + 0.006:
                     continue
-                # If we are already at/past the moment, only accept a press
-                # while the needle can still land inside the arc (plus one
-                # frame of slack); beyond that it is genuinely too late.
-                if fire_at < now2 - half_s - frame_s:
+                # Late side: DO NOT give up just because we are past the Great arc.
+                # Zone order along the sweep is  failure -> GREAT -> GOOD -> failure,
+                # so a late press still scores Good while skipping the check scores a
+                # hard failure. Pressing is always at least as good as not pressing,
+                # so only bail out once we are past the END of the Good band too.
+                #
+                # Good is 13% of the circle (46.8 deg) and Great is the first 3%
+                # (10.8 deg), so roughly 36 deg of Good remain after the Great exit.
+                GOOD_REMAIN_DEG = 34.0        # conservative: stay inside Good
+                # Hook struggle has one wide success arc and no Good band.
+                # Its aim is the arc centre, so allow exactly the measured
+                # half-width (with a tiny edge margin) on either side.
+                if qte_mode == "struggle":
+                    GOOD_REMAIN_DEG = max(0.0, width / 2.0 - 8.0)
+                    # The normal landing-probe verdict calls anything inside
+                    # GAME_GREAT_HALF_DEG "GREAT". That is meaningless for a
+                    # struggle check, where the whole white arc is success.
+                    # Keep the real half-width for its verdict in log/QA.
+                    landing_half_deg = width / 2.0
+                else:
+                    landing_half_deg = max(width / 2.0, GAME_GREAT_HALF_DEG)
+                # fire_at already points at the aim (Great centre), so the
+                # remaining room past that point is half Great + rest of Good.
+                late_s = (half_s + GOOD_REMAIN_DEG / rate)
+                if fire_at < now2 - late_s:
                     continue
-                # Guard against pressing on a stale estimate: the needle must
-                # still be approaching the zone (never past its centre).
-                if need > 120.0:
+                # The needle may legitimately have swept a little past the aim, in
+                # which case need wraps toward 360. Only reject a genuinely stale
+                # estimate, i.e. still more than 120 deg short of the target.
+                if 120.0 < need < 240.0:
                     continue
+                # Sleep out the remaining prediction, but never overshoot it:
+                # the old busy loop could be entered with a stale fire_at and
+                # return immediately, causing the 157 ms -> 115 ms mismatch
+                # observed in the reproduced MISS.
                 if fire_at > now2:
-                    while time.monotonic() < fire_at:
-                        pass
+                    while True:
+                        remaining = fire_at - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        if remaining > 0.001:
+                            time.sleep(min(remaining - 0.0005, 0.010))
+                        else:
+                            pass
     
                 if args.debug:
                     print(
@@ -1029,12 +1689,18 @@ def main(argv=None):
                 if fired:
                     continue
     
+                # Stamp the press BEFORE emitting the key, so the very next
+                # loop iteration already sees the cooldown. Setting it only
+                # after key_up left a window where a second press 5-15 ms
+                # later could still be planned and sent.
+                last_press_at = time.monotonic()
                 fired = True
                 pending_fired = True
                 fired_qt += 1
                 hits += 1
                 log(
                     "hit",
+                    mode=qte_mode,
                     angle=round(angle, 2),
                     zone=[round(zone[0], 2), round(zone[1], 2)],
                     centre=round(centre, 2),
@@ -1061,6 +1727,7 @@ def main(argv=None):
                     time.sleep(0.018)
                     input_win.key_up(press_vk)
                     held = False
+                    last_press_at = time.monotonic()
                     if control is not None:
                         control.record_qte()
                     # Arm the measured-landing probe. The previous code
@@ -1069,6 +1736,9 @@ def main(argv=None):
                     # latency adaptor never moved from its initial value.
                     # Instead we now watch the frozen needle (see above).
                     landing_probe = {"aim": aim, "rate": rate,
+                                     "measured_half_width": width / 2.0,
+                                     "half_width": landing_half_deg,
+                                     "mode": qte_mode,
                                      "last": None, "still": 0, "frames": 0,
                                      "t_press": t_cap, "angle_at_press": angle}
             pass
@@ -1098,8 +1768,6 @@ def main(argv=None):
                 break
             except Exception as exc:
                 failures += 1
-                import traceback as _tb
-                log("recovered_tb", tb=_tb.format_exc()[-1200:])
                 log("recovered", error=repr(exc), failures=failures)
                 if control is not None:
                     control.set_health(f"正在恢复({failures})")
