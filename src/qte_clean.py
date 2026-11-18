@@ -121,6 +121,28 @@ def region_for(monitor, cx, cy, half):
 # so verdict logging must not use that measured width or a late-but-fine
 # landing gets reported as MISS even though the game scored it Great.
 GAME_GREAT_HALF_DEG = 5.4
+# Official Dead by Daylight percentages (3% Great / 13% or 15% Good).
+# 360 * 0.03 = 10.8 deg Great, 360 * 0.13 = 46.8 deg Good (repair),
+# 360 * 0.15 = 54.0 deg Good (healing).
+GAME_GREAT_WIDTH_DEG = 10.8
+GAME_REPAIR_GOOD_WIDTH_DEG = 46.8
+GAME_HEAL_GOOD_WIDTH_DEG = 54.0
+HOOK_STRUGGLE_MIN_DEG = 30.0
+HOOK_STRUGGLE_MAX_DEG = 75.0
+
+class _Clock:
+    """Indirection for deterministic replay tests.
+
+    Production uses the real monotonic clock and sleep. Tests may replace the
+    module-level CLOCK with a virtual clock so the same detector loop can be
+    driven from recorded frames without depending on wall-clock speed.
+    """
+    def monotonic(self):
+        return time.monotonic()
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+CLOCK = _Clock()
 
 
 def build_parser():
@@ -215,7 +237,7 @@ def main(argv=None):
             telemetry.replace(telemetry.with_suffix(telemetry.suffix + ".1"))
     except Exception:
         telemetry = None
-    started = time.monotonic()
+    started = CLOCK.monotonic()
     # Hard safety gate: never send input unless the focused app is an
     # explicitly allowed target. The simulator is allowed by title by default.
     target_processes = tuple(args.target_process or (
@@ -239,7 +261,7 @@ def main(argv=None):
     def log(event, **fields):
         if telemetry is None:
             return
-        record = {"t": round(time.monotonic() - started, 4), "event": event, **fields}
+        record = {"t": round(CLOCK.monotonic() - started, 4), "event": event, **fields}
         try:
             with telemetry.open("a", encoding="utf-8", errors="replace") as stream:
                 stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
@@ -525,7 +547,7 @@ def main(argv=None):
         if input_win.is_allowed_foreground(target_processes, target_titles) is False:
             return
         # Stamp before the key event, exactly as the single-shot path does.
-        last_press_at = time.monotonic()
+        last_press_at = CLOCK.monotonic()
         wiggle_state = "shot"
         wiggle_state_at = t_cap
         wiggle_side = side
@@ -543,10 +565,10 @@ def main(argv=None):
         else:
             input_win.key_down(press_vk)
             held = True
-            time.sleep(0.018)
+            CLOCK.sleep(0.018)
             input_win.key_up(press_vk)
             held = False
-            last_press_at = time.monotonic()
+            last_press_at = CLOCK.monotonic()
             if control is not None:
                 control.record_qte()
 
@@ -560,7 +582,7 @@ def main(argv=None):
         nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes, wiggle_last_dir, wiggle_last_shot, wiggle_angles
         try:
             while True:
-                now = time.monotonic()
+                now = CLOCK.monotonic()
                 # Per-iteration capture state. The lock/search branch below may
                 # replace these with a preloaded centre crop.
                 preloaded = None
@@ -586,7 +608,7 @@ def main(argv=None):
                             foreground_title=input_win.foreground_title(),
                             allowed_processes=list(target_processes),
                             allowed_titles=list(target_titles))
-                    time.sleep(1 / 60)
+                    CLOCK.sleep(1 / 60)
                     continue
                 pause = input_win.is_down(pause_vk)
                 if control is not None:
@@ -607,7 +629,7 @@ def main(argv=None):
                         input_win.key_up(press_vk)
                         held = False
                     reset_detection("paused")
-                    time.sleep(1 / 120)
+                    CLOCK.sleep(1 / 120)
                     continue
     
 
@@ -654,7 +676,7 @@ def main(argv=None):
 
                 if preloaded is not None:
                     raw, gray, ox, oy = preloaded
-                    t_cap = time.monotonic()
+                    t_cap = CLOCK.monotonic()
                 if ring is None and learned_ring is not None:
                     cx, cy, radius = learned_ring
                     locked_source = "learned"
@@ -738,7 +760,7 @@ def main(argv=None):
                                         ring_ok=False, cx=round(cx, 1),
                                         cy=round(cy, 1), radius=round(radius, 1),
                                         contrast=None if mv is None else round(mv[3], 3))
-                                time.sleep(1 / 240)
+                                CLOCK.sleep(1 / 240)
                                 continue
                             locked_source = locked_source if locked_source == "auto" else "constant"
                             locked_score = round(float(mv[3]), 3)
@@ -806,14 +828,14 @@ def main(argv=None):
                                 region = None
                                 if args.debug:
                                     print("waiting for a real skill-check ring", flush=True)
-                                time.sleep(1 / 120)
+                                CLOCK.sleep(1 / 120)
                                 continue
                         elif found is not None:
                             cx, cy, radius = found
                             locked_source = "full_scan"
                             locked_score = None
                         else:
-                            time.sleep(1 / 240)
+                            CLOCK.sleep(1 / 240)
                             continue
                     if preloaded is None:
                         # cx/cy are monitor-local; region_for needs global coords.
@@ -841,13 +863,13 @@ def main(argv=None):
                         gcx = monitor["left"] + cx
                         gcy = monitor["top"] + cy
                         region, ox, oy = region_for(monitor, gcx, gcy, half)
-                    grab_started = time.monotonic()
+                    grab_started = CLOCK.monotonic()
                     raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
                     # The screenshot represents a frame delivered during
                     # mss.grab(), not necessarily at its completion. Midpoint
                     # timing removes the periodic 250-400 deg/s illusion seen
                     # on a page that is actually rotating at 327 deg/s.
-                    t_cap = (grab_started + time.monotonic()) * 0.5
+                    t_cap = (grab_started + CLOCK.monotonic()) * 0.5
                     gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
                 if 'preloaded' in locals() and preloaded is not None:
                     preloaded = None
@@ -915,12 +937,12 @@ def main(argv=None):
                                 samples=len(samples), ring_ok=False,
                                 peak=None if verified is None else round(verified[0], 3),
                                 contrast=None if verified is None else round(verified[3], 3))
-                        time.sleep(1 / 240)
+                        CLOCK.sleep(1 / 240)
                         continue
                     learn_failures = 0
                 if sampler is None or not sampler.valid(gray.shape):
                     reset_detection("invalid_sampler")
-                    time.sleep(0.05)
+                    CLOCK.sleep(0.05)
                     continue
     
                 if sampler is None or not sampler.valid(gray.shape):
@@ -928,7 +950,7 @@ def main(argv=None):
                     # for one iteration. Touching it here raised AttributeError and
                     # restarted the whole detector session.
                     reset_detection("sampler_unset")
-                    time.sleep(0.02)
+                    CLOCK.sleep(0.02)
                     continue
                 try:
                     good_hist = sampler.thickness(gray, 140)
@@ -954,9 +976,29 @@ def main(argv=None):
                 found_zone = fast_geo.find_zone_stable(zone_hist)
                 wide_zone = None
                 dual_zone = None
-                if qte_mode != "wiggle":
+                # Repair/healing is the safety-critical path and has strict
+                # priority: whenever the bottom HUD is armed, never let the
+                # two-band Wiggle detector take over. The carried-survivor
+                # screen can also show a bottom bar, but in that state the
+                # single-zone repair checker will not verify (different ring),
+                # so this guard costs nothing and prevents cross-mode stealing.
+                if qte_mode == "wiggle" and repair_armed:
+                    # Hard exit: a live repair/medical HUD always wins. Keep
+                    # the learned ring geometry but drop all Wiggle state so a
+                    # stale dual-zone cannot press into a generator check.
+                    qte_mode = "normal"
+                    wiggle_state = "idle"
+                    wiggle_side = None
+                    wiggle_last_shot = None
+                    wiggle_angles.clear()
+                    wiggle_history.clear()
+                    wiggle_great_history.clear()
+                    dual_zone = None
+                    found_zone = None
+                if qte_mode != "wiggle" and not repair_armed:
                     # Carried-survivor Wiggle checks are the only in-game
-                    # checks with TWO opposing success bands.
+                    # checks with TWO opposing success bands. Require the
+                    # dedicated dual detector AND no repair HUD.
                     try:
                         dual_zone = fast_geo.find_dual_zone_stable(
                             wiggle_history, wiggle_great_history)
@@ -976,7 +1018,13 @@ def main(argv=None):
                     # here, before any zone is tracked, so a normal Great
                     # arc without its HUD cannot leak into this path.
                     wide_zone = fast_geo.find_wide_zone_stable(zone_hist)
-                    if wide_zone is not None:
+                    # A real hook struggle sweeps steadily at about 327 deg/s.
+                    # Width alone is not enough: scenery edges can produce the
+                    # same 30-75 deg thickness profile. Only enter struggle
+                    # mode when speed has been measured and is in range.
+                    struggle_ok = (wide_zone is not None
+                                   and 300.0 <= speed <= 355.0)
+                    if struggle_ok:
                         found_zone = (wide_zone[0], wide_zone[1])
                         qte_mode = "struggle"
                     else:
@@ -1023,7 +1071,7 @@ def main(argv=None):
                     if len(zone_hist) < 6:
                         if args.trace and len(zone_hist) == 1:
                             log("warming_zone", n=len(zone_hist))
-                        time.sleep(1 / 240)
+                        CLOCK.sleep(1 / 240)
                         continue
                     missing_frames += 1
                     if qte_key is not None and not pending_fired:
@@ -1561,10 +1609,10 @@ def main(argv=None):
                         width=round(width,1), need=round(need,1), rate=round(rate,1),
                         wait_ms=round(wait_s*1000,2), fired=fired)
                 if struggle_now:
-                    fire_at = now2 = time.monotonic()
+                    fire_at = now2 = CLOCK.monotonic()
                 else:
                     fire_at = t_angle + wait_s - horizon
-                    now2 = time.monotonic()
+                    now2 = CLOCK.monotonic()
                 # A fired flag belongs only to the current skill-check run.
                 # If enough time has passed while the ring is continuously
                 # visible, this must be a new chance rather than permanently
@@ -1609,7 +1657,7 @@ def main(argv=None):
                 # Hard safety net: two SPACE presses closer than 350 ms are
                 # always the same physical check. The second one used to overwrite
                 # a correct landing with a MISS.
-                if last_press_at is not None and (time.monotonic() - last_press_at) < 0.35:
+                if last_press_at is not None and (CLOCK.monotonic() - last_press_at) < 0.35:
                     continue
                 if pending_fired:
                     continue
@@ -1671,11 +1719,11 @@ def main(argv=None):
                 # observed in the reproduced MISS.
                 if fire_at > now2:
                     while True:
-                        remaining = fire_at - time.monotonic()
+                        remaining = fire_at - CLOCK.monotonic()
                         if remaining <= 0.0:
                             break
                         if remaining > 0.001:
-                            time.sleep(min(remaining - 0.0005, 0.010))
+                            CLOCK.sleep(min(remaining - 0.0005, 0.010))
                         else:
                             pass
     
@@ -1693,7 +1741,7 @@ def main(argv=None):
                 # loop iteration already sees the cooldown. Setting it only
                 # after key_up left a window where a second press 5-15 ms
                 # later could still be planned and sent.
-                last_press_at = time.monotonic()
+                last_press_at = CLOCK.monotonic()
                 fired = True
                 pending_fired = True
                 fired_qt += 1
@@ -1724,10 +1772,10 @@ def main(argv=None):
                         continue
                     input_win.key_down(press_vk)
                     held = True
-                    time.sleep(0.018)
+                    CLOCK.sleep(0.018)
                     input_win.key_up(press_vk)
                     held = False
-                    last_press_at = time.monotonic()
+                    last_press_at = CLOCK.monotonic()
                     if control is not None:
                         control.record_qte()
                     # Arm the measured-landing probe. The previous code
@@ -1755,7 +1803,7 @@ def main(argv=None):
                 elif tray is not None:
                     tray.stop()
                 break
-            if args.seconds and time.monotonic() - started >= args.seconds:
+            if args.seconds and CLOCK.monotonic() - started >= args.seconds:
                 break
             if control is not None and control.stop_event.is_set():
                 break
@@ -1783,12 +1831,12 @@ def main(argv=None):
                 except Exception:
                     pass
                 delay = min(3.0, 0.25 * failures)
-                time.sleep(delay)
+                CLOCK.sleep(delay)
                 try:
                     sct = mss.mss()
                 except Exception as exc2:
                     log("recover_create_failed", error=repr(exc2))
-                    time.sleep(min(5.0, 0.5 * failures))
+                    CLOCK.sleep(min(5.0, 0.5 * failures))
     detector_thread = threading.Thread(
         target=detector_worker, name="DBDQteDetector", daemon=True
     )
@@ -1797,7 +1845,7 @@ def main(argv=None):
         while True:
             if control is not None and control.stop_event.is_set():
                 return
-            if args.seconds and time.monotonic() - started >= args.seconds:
+            if args.seconds and CLOCK.monotonic() - started >= args.seconds:
                 if control is not None:
                     control.request_stop()
                 elif tray is not None:
@@ -1806,7 +1854,7 @@ def main(argv=None):
             if not detector_thread.is_alive():
                 log("detector_stopped")
                 return
-            time.sleep(0.5)
+            CLOCK.sleep(0.5)
 
     threading.Thread(target=watchdog, name="DBDQteWatchdog", daemon=True).start()
 
