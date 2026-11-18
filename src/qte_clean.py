@@ -209,6 +209,13 @@ def build_parser():
                              "ring). The in-game path keeps its strict gates.")
     parser.add_argument("--no-tray", action="store_true",
                         help="run without the notification-area icon (debug use)")
+    parser.add_argument("--rapid-qte", choices=["auto", "on", "off"], default="auto",
+                        help="Merciless Storm style back-to-back checks. auto "
+                             "enables the short re-arm path when a new zone "
+                             "appears at least 15 deg away from the previous one "
+                             "and the prior check was already pressed.")
+    parser.add_argument("--rapid-gap-s", type=float, default=0.28,
+                        help="minimum gap between back-to-back checks")
     return parser
 
 
@@ -284,6 +291,8 @@ def main(argv=None):
         wiggle_angles.clear()
         zone_hist.clear()
         nonlocal qte_key, speed, last_zone_mem, last_zone_mem_at, pending_fired, pointer_missing, missing_frames, last_need, swept_deg, next_zone_changed, last_press_at, width_hist
+        nonlocal struggle_hist
+        nonlocal rapid_prev_centre, rapid_prev_at, rapid_run
         ring = None
         sampler = None
         region = None
@@ -318,6 +327,7 @@ def main(argv=None):
     monitor = monitors[monitor_index]
     hud_region = fast_geo.hud_region(monitor)
     zone_hist = []
+    struggle_hist = []
     hud_hits = 0
     repair_armed = False
     # "normal" is the existing repair/medical Great checker. "struggle" is
@@ -355,6 +365,12 @@ def main(argv=None):
     next_zone_changed = False
     width_hist = []
     last_press_at = None
+    # Rapid/Merciless Storm state: when the game replaces a consumed zone
+    # with a new one at least 15 deg away inside a short interval, re-arm
+    # immediately instead of waiting for the 5-frame drift debounce.
+    rapid_prev_centre = None
+    rapid_prev_at = 0.0
+    rapid_run = 0
     direction = [0]
     seen_qt = 0
     qte_width = 0.0
@@ -420,6 +436,20 @@ def main(argv=None):
         nonlocal wiggle_last_dir, wiggle_last_shot, wiggle_angles, last_press_at, hits, fired_qt
         if sampler is None or raw is None:
             return
+        # Yellow / red success-failure rings are feedback, not a live target.
+        # Never press on them: the check has already been consumed.
+        hsv_now = cv2.cvtColor(raw, cv2.COLOR_BGR2HSV)
+        feedback = fast_geo.feedback_state(hsv_now, sampler)
+        if feedback is not None:
+            if feedback == "failure" and wiggle_state != "blocked":
+                log("wiggle_failure_feedback")
+            wiggle_state = "blocked"
+            wiggle_state_at = t_cap
+            return
+        if wiggle_state == "blocked":
+            # White ring restored: allow the next physical check again.
+            wiggle_state = "armed"
+            wiggle_state_at = t_cap
         angle = fast_geo.pointer_angle(
             sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV)))
         if angle is None:
@@ -452,7 +482,7 @@ def main(argv=None):
 
         # Red is failure feedback, never a success zone. If the whole Good
         # band turns red, wait for the normal white/blue frame again.
-        red = sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV))
+        red = sampler.red_mask(hsv_now)
         red_ratio = float(red.sum()) / max(1.0, float(red.size))
         # The pointer itself is red, so use angular coverage away from pointer.
         red_bins = red.sum(axis=1) > 0
@@ -575,6 +605,8 @@ def main(argv=None):
     def run_detector_session():
         nonlocal held, enabled, last_pause, next_scan, ring, sampler, region, zone
         nonlocal fired, unwrapped, last_angle, last_angle_change, qte_key, speed, last_zone_mem, last_zone_mem_at, swept_deg, next_zone_changed, last_press_at
+        nonlocal struggle_hist
+        nonlocal rapid_prev_centre, rapid_prev_at, rapid_run
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
         nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, bias_dir, bias_run, over_dir, over_run, far_bias_dir, far_bias_run, _far_override, zone_drift_run
         nonlocal landing_probe
@@ -959,7 +991,12 @@ def main(argv=None):
                     log("wiggle_thickness_error", error=repr(exc))
                     good_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
                     great_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
-                zone_hist.append(sampler.thickness(gray))
+                thick_140 = sampler.thickness(gray, 140)
+                thick_205 = sampler.thickness(gray, 205)
+                zone_hist.append(thick_140)
+                struggle_hist.append(thick_205)
+                if len(struggle_hist) > 12:
+                    del struggle_hist[0]
                 if len(zone_hist) > 12:
                     del zone_hist[0]
                 wiggle_history.append(good_hist)
@@ -1018,11 +1055,13 @@ def main(argv=None):
                     # here, before any zone is tracked, so a normal Great
                     # arc without its HUD cannot leak into this path.
                     wide_zone = fast_geo.find_wide_zone_stable(zone_hist)
-                    # A real hook struggle sweeps steadily at about 327 deg/s.
-                    # Width alone is not enough: scenery edges can produce the
-                    # same 30-75 deg thickness profile. Only enter struggle
-                    # mode when speed has been measured and is in range.
+                    # ASC labels this UI "full white": the whole success band
+                    # is a solid 205-bright arc, unlike a repair Great core
+                    # whose 205-bright band is only about 11 degrees. Require
+                    # the same arc to survive the 205 threshold.
+                    white_zone = fast_geo.find_wide_zone_stable(struggle_hist)
                     struggle_ok = (wide_zone is not None
+                                   and white_zone is not None
                                    and 300.0 <= speed <= 355.0)
                     if struggle_ok:
                         found_zone = (wide_zone[0], wide_zone[1])
@@ -1129,6 +1168,33 @@ def main(argv=None):
                     # Require six consecutive wide-arc measurements so a
                     # transient scenery edge can never get as far as SPACE.
                     continue
+                # --- Rapid / Merciless Storm re-arm -----------------------
+                # A normal check disappears between attempts. Merciless Storm
+                # replaces the consumed zone with a new one almost immediately,
+                # so the 5-frame drift debounce + 0.45 s age gate would miss
+                # every later check. A new centre at least 15 deg away is
+                # unambiguous: no rendering jitter moves a real zone that far.
+                _centre_now = (zone[0] + ((zone[1] - zone[0]) % 360.0) / 2.0) % 360.0
+                if (args.rapid_qte != "off" and rapid_prev_centre is not None
+                        and last_press_at is not None
+                        and (t_cap - rapid_prev_at) <= max(1.5, args.rapid_gap_s * 5.0)
+                        and abs((( _centre_now - rapid_prev_centre + 180.0) % 360.0) - 180.0) >= 15.0):
+                    if zone_confirm >= 2 and (CLOCK.monotonic() - last_press_at) >= args.rapid_gap_s:
+                        log("rapid_rearm", prev=round(rapid_prev_centre, 1),
+                            now=round(_centre_now, 1), gap_s=round(t_cap - rapid_prev_at, 2))
+                        qte_key = (zone[0], zone[1])
+                        rapid_prev_centre = _centre_now
+                        rapid_prev_at = t_cap
+                        rapid_run += 1
+                        pending_fired = False
+                        fired = False
+                        zone_drift_run = 0
+                        width_hist.clear()
+                        swept_deg = 0.0
+                        next_zone_changed = True
+                        first_seen = t_cap
+                        landing_probe = None
+                        zone_confirm = 2
                 if qte_key is None:
                     qte_key = (zone[0], zone[1])
                     # Do not double-count one physical check just because a transient
@@ -1144,6 +1210,12 @@ def main(argv=None):
                     # whether the same check reappeared after a transient reset.
                     last_zone_mem = (zone[0], zone[1])
                     last_zone_mem_at = t_cap
+                    if rapid_prev_centre is None:
+                        rapid_prev_centre = _centre_now
+                        rapid_prev_at = t_cap
+                    elif abs((( _centre_now - rapid_prev_centre + 180.0) % 360.0) - 180.0) < 15.0:
+                        # Same physical zone, not a rapid sequence.
+                        rapid_run = 0
                     zone_drift_run = 0
                     drift = abs(((zone[0] - qte_key[0] + 180.0) % 360.0) - 180.0)
                     zone_drift_run = zone_drift_run + 1 if drift > 25.0 else 0
@@ -1559,6 +1631,12 @@ def main(argv=None):
                     rate = 327.0
                 elif measured_speed >= 355.0:
                     rate = min(406.0, max(327.0, measured_speed))
+                elif rapid_run > 0 and measured_speed >= 300.0:
+                    # Back-to-back checks (Merciless Storm / Hyperfocus) can
+                    # run faster than the 327 baseline. Once rapid re-arm has
+                    # happened, trust the measured slope but keep the hard
+                    # Hyperfocus ceiling.
+                    rate = min(406.0, max(327.0, measured_speed))
                 else:
                     rate = 327.0
                 centre = (zone[0] + width / 2.0) % 360.0
@@ -1742,6 +1820,9 @@ def main(argv=None):
                 # after key_up left a window where a second press 5-15 ms
                 # later could still be planned and sent.
                 last_press_at = CLOCK.monotonic()
+                if rapid_prev_centre is None:
+                    rapid_prev_centre = centre
+                rapid_prev_at = t_cap
                 fired = True
                 pending_fired = True
                 fired_qt += 1
