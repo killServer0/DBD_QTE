@@ -25,6 +25,8 @@ import ring_finder
 import tray_win
 
 
+APP_VERSION = "v29"
+
 def _ring_candidates(frame, scale, param2, min_run):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -318,17 +320,75 @@ def main(argv=None):
         print("no usable monitor", file=sys.stderr)
         return 2
     monitor_index = args.monitor
-    # monitor 0 means "follow the game window"; an explicit index wins.
+    monitor_reason = "explicit"
+    # v27 monitor selection. Priority:
+    #   1. explicit --monitor index (unchanged behaviour)
+    #   2. the monitor that contains the game's own window (by process name;
+    #      the assistant is usually launched from Explorer, so the foreground
+    #      window is on the desktop monitor, not the game's monitor)
+    #   3. the highest-resolution monitor (game machines run the 4K display;
+    #      ties fall back to the foreground-follow logic)
+    #   4. previous foreground-follow logic
     if args.monitor <= 0:
-        follow = input_win.monitor_for_window(
-            monitors, input_win.foreground_window_rect())
-        monitor_index = follow if follow is not None else 1
+        game_rect = input_win.game_window_rect()
+        if game_rect is not None:
+            follow = input_win.monitor_for_window(monitors, game_rect)
+            if follow is not None:
+                monitor_index = follow
+                monitor_reason = "game_window"
+        if monitor_index <= 0:
+            best = None
+            for index in range(1, len(monitors)):
+                mon = monitors[index]
+                area = mon["width"] * mon["height"]
+                if best is None or area > best[0]:
+                    best = (area, index)
+            if best is not None:
+                monitor_index = best[1]
+                monitor_reason = "highest_resolution"
+        if monitor_index <= 0:
+            follow = input_win.monitor_for_window(
+                monitors, input_win.foreground_window_rect())
+            if follow is not None:
+                monitor_index = follow
+                monitor_reason = "foreground_follow"
+        if monitor_index <= 0:
+            monitor_index = 1
+            monitor_reason = "fallback_first"
     monitor_index = max(1, min(monitor_index, len(monitors) - 1))
     monitor = monitors[monitor_index]
+    # v24: load the HUD label templates shipped next to the program. They
+    # distinguish "repair/heal" from "wiggle"; any uncertainty defaults to
+    # repair so the safety-critical path always wins.
+    try:
+        if getattr(sys, "frozen", False):
+            _base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        else:
+            _base = Path(__file__).resolve().parent
+        fast_geo.set_label_templates(str(_base / "templates"))
+        log("label_templates", path=str(_base / "templates"))
+    except Exception as exc:
+        log("label_templates_failed", error=repr(exc))
+    log("monitor_selected", index=monitor_index,
+        width=monitor["width"], height=monitor["height"],
+        reason=monitor_reason)
+    # v24: search a taller bottom strip and take the best horizontal band.
+    # The recorded 4K layout scores ~2750 in the fixed strip, but the failing
+    # live 4K session scored 0 most of the time with isolated 957 peaks, which
+    # means the bar was outside the fixed region.
     hud_region = fast_geo.hud_region(monitor)
+    hud_search_region = {
+        "left": monitor["left"] + int(monitor["width"] * 0.18),
+        "top": monitor["top"] + int(monitor["height"] * 0.72),
+        "width": max(8, int(monitor["width"] * 0.64)),
+        "height": max(8, int(monitor["height"] * 0.20)),
+    }
     zone_hist = []
     struggle_hist = []
     hud_hits = 0
+    hud_last_seen = 0.0
+    hud_label = "repair"
+    ring_miss = 0
     repair_armed = False
     # "normal" is the existing repair/medical Great checker. "struggle" is
     # the hook-struggle path (wide white arc, no Great/Good distinction).
@@ -407,7 +467,7 @@ def main(argv=None):
     held = False
     next_scan = 0.0
     atexit.register(input_win.key_up, press_vk)
-    log("started",
+    log("started", version=APP_VERSION,
         exe=str(Path(sys.executable).resolve()),
         frozen=bool(getattr(sys, "frozen", False)),
         key=args.key, dry_run=args.dry_run,
@@ -610,7 +670,7 @@ def main(argv=None):
         nonlocal last_need, pending_fired, missing_frames, pointer_missing, seen_qt
         nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, bias_dir, bias_run, over_dir, over_run, far_bias_dir, far_bias_run, _far_override, zone_drift_run
         nonlocal landing_probe
-        nonlocal hud_hits, repair_armed, qte_mode, width_hist
+        nonlocal hud_hits, hud_last_seen, hud_label, ring_miss, repair_armed, qte_mode, width_hist
         nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes, wiggle_last_dir, wiggle_last_shot, wiggle_angles
         try:
             while True:
@@ -671,30 +731,45 @@ def main(argv=None):
                 # the only path allowed when repair_armed is false.
                 if args.repair_hud_min > 0:
                     hud_gray = cv2.cvtColor(
-                        np.asarray(sct.grab(hud_region), dtype=np.uint8)[:, :, :3],
+                        np.asarray(sct.grab(hud_search_region), dtype=np.uint8)[:, :, :3],
                         cv2.COLOR_BGR2GRAY)
-                    hud_score = fast_geo.repair_hud_score(hud_gray)
+                    hud_score = fast_geo.repair_hud_score_robust(hud_gray)
+                    # Only an explicit wiggle label may hand priority to the
+                    # carried-survivor path. Everything else (repair, healing,
+                    # unknown, low-confidence) stays on the repair path.
+                    hud_label = fast_geo.hud_action_label(hud_gray)
                     # Resolution-independent gate: the bar covers a fixed
                     # fraction of the strip, so scale the required pixel count
                     # by the strip area (4K needs ~4x the pixels of 1080p).
-                    strip_area = max(1, hud_region["width"] * hud_region["height"])
-                    # v17: 0.00095 -> 0.00066 (~180 px on 4K). A dim or partly
-                    # occluded repair bar used to leave the detector unarmed, so a real
-                    # skill check was ignored entirely.
-                    scaled = int(strip_area * 0.00066)
+                    strip_area = max(1, hud_search_region["width"] * hud_search_region["height"])
+                    scaled = int(strip_area * 0.00012)
                     hud_need = scaled if args.repair_hud_min == 1200 else args.repair_hud_min
-                    hud_need = max(120, hud_need)
+                    hud_need = max(40, hud_need)
                 else:
                     # Gate disabled (practice page / debug): stay armed.
                     hud_score = 0
                     hud_need = 0
                 if hud_need:
-                    hud_hits = hud_hits + 1 if hud_score >= hud_need else 0
-                    if hud_hits >= 2:
+                    # One qualifying frame is enough to arm; the HUD is
+                    # semi-transparent and its bright pixels pulse frame to
+                    # frame, so requiring consecutive hits silently disabled
+                    # the whole detector on some 4K setups.
+                    if hud_score >= hud_need:
+                        hud_hits += 1
+                        hud_last_seen = now
+                        if not repair_armed:
+                            log("hud_armed", hud_score=hud_score, hud_need=hud_need,
+                                hits=hud_hits, label=hud_label)
                         repair_armed = True
-                    elif hud_hits == 0:
+                    elif repair_armed and (now - hud_last_seen) > 0.35:
+                        # Hold the armed state for 0.35 s so a one-frame dim
+                        # patch between captures does not disarm mid-check.
                         repair_armed = False
+                        hud_hits = 0
+                        log("hud_disarmed", hud_score=hud_score, hud_need=hud_need,
+                            idle_s=round(now - hud_last_seen, 3))
                 else:
+                    # Gate disabled: preserve the old practice/debug behavior.
                     repair_armed = True
                 # Do not bail out just because the bottom repair bar is
                 # absent: hook-struggle checks have no such bar. The mode
@@ -912,7 +987,10 @@ def main(argv=None):
                 if ring is not None and not args.full_scan:
                     check_cx = (monitor["left"] + ring[0]) - ox
                     check_cy = (monitor["top"] + ring[1]) - oy
-                    verified = fast_geo.verify_ring(gray, check_cx, check_cy, ring[2])
+                    verified_raw = fast_geo.verify_ring(gray, check_cx, check_cy, ring[2])
+                    verified_norm = fast_geo.verify_ring(
+                        fast_geo.normalize_frame(gray), check_cx, check_cy, ring[2])
+                    verified = verified_raw
                     # The in-game ring is a thick bright band (contrast
                     # 0.6-0.85), so 0.40 keeps scenery out. Third-party
                     # practice simulators draw a thinner ring (contrast
@@ -934,19 +1012,82 @@ def main(argv=None):
                     # the contrast value. The 0.594/0.186 samples dropped mid-check had
                     # 59% band coverage: a real ring, wrongly rejected.
                     ring_gate = 0.15 if args.simulator else 0.30
-                    if verified is None:
-                        ring_ok = False
-                    elif args.simulator:
-                        ring_ok = verified[3] >= ring_gate
+
+                    def ring_passes(value):
+                        if value is None:
+                            return False
+                        if args.simulator:
+                            return value[3] >= ring_gate
+                        return (value[3] >= ring_gate
+                                or (value[0] >= 0.50 and value[3] >= 0.15))
+
+                    # Keep v21's normal-image path and v28's dark-HDR fallback
+                    # independently: either image may satisfy the same hard
+                    # geometric gate. Normalisation can lower contrast when the
+                    # frame is already bright, so it must not be the sole input.
+                    if ring_passes(verified_raw):
+                        verified = verified_raw
+                        ring_ok = True
+                    elif ring_passes(verified_norm):
+                        verified = verified_norm
+                        ring_ok = True
                     else:
-                        ring_ok = (verified[3] >= ring_gate
-                                   or (verified[0] >= 0.50 and verified[3] >= 0.15))
+                        if (verified_norm is not None
+                                and (verified_raw is None or verified_norm[3] > verified_raw[3])):
+                            verified = verified_norm
+                        else:
+                            verified = verified_raw
+                        ring_ok = False
+                    if not ring_ok and repair_armed:
+                        # The fixed 4K geometry can be off by a few pixels on
+                        # some displays (DPI scaling / render mode). Calibrate
+                        # locally and reuse the result, otherwise every check
+                        # verifies at ~0.43 and is discarded.
+                        cal = fast_geo.find_ring_local(gray, ring[0], ring[1], ring[2])
+                        if cal is None:
+                            cal = fast_geo.find_ring_local(
+                                fast_geo.normalize_frame(gray), ring[0], ring[1], ring[2])
+                        if cal is not None:
+                            ncx, ncy, nrad, calv = cal
+                            log("ring_recalibrated", old=[round(ring[0],1), round(ring[1],1), round(ring[2],1)],
+                                new=[round(ncx,1), round(ncy,1), round(nrad,1)],
+                                peak=round(calv[0],3), contrast=round(calv[3],3))
+                            learned_ring = (ncx, ncy, nrad)
+                            ring = learned_ring
+                            gcx = monitor["left"] + ncx
+                            gcy = monitor["top"] + ncy
+                            half = int(nrad * 1.45) + 20
+                            region, ox, oy = region_for(monitor, gcx, gcy, half)
+                            sampler = fast_geo.PolarSampler(
+                                gcx - ox, gcy - oy, nrad,
+                                shape=(region["height"], region["width"]))
+                            verified_raw = fast_geo.verify_ring(
+                                gray, gcx - ox, gcy - oy, nrad)
+                            verified_norm = fast_geo.verify_ring(
+                                fast_geo.normalize_frame(gray), gcx - ox, gcy - oy, nrad)
+                            if ring_passes(verified_raw):
+                                verified = verified_raw
+                                ring_ok = True
+                            elif ring_passes(verified_norm):
+                                verified = verified_norm
+                                ring_ok = True
+                            else:
+                                verified = verified_raw
+                                ring_ok = False
                     if not ring_ok:
-                        # No live skill-check here. This is completely normal:
-                        # most of the time there is no QTE on screen. Drop only
-                        # the per-QTE state and keep the learned screen geometry
-                        # (the circle position/size belongs to the display, not
-                        # to a single skill check).
+                        # A real skill check can fail verification for one
+                        # frame on a dark or busy background. Tearing the whole
+                        # sample window down on a single miss made the detector
+                        # restart before it could accumulate the 6 frames needed
+                        # for a rate estimate, so a live check timed out with
+                        # samples stuck at 0/1.
+                        ring_miss += 1
+                        if ring_miss <= 8 and (samples or qte_key is not None):
+                            # Keep the live sample window: one bad frame must
+                            # not discard a check that is still on screen.
+                            CLOCK.sleep(1 / 240)
+                            continue
+                        ring_miss = 0
                         zone_confirm = 0
                         ring = None
                         sampler = None
@@ -971,6 +1112,7 @@ def main(argv=None):
                                 contrast=None if verified is None else round(verified[3], 3))
                         CLOCK.sleep(1 / 240)
                         continue
+                    ring_miss = 0
                     learn_failures = 0
                 if sampler is None or not sampler.valid(gray.shape):
                     reset_detection("invalid_sampler")
@@ -984,15 +1126,16 @@ def main(argv=None):
                     reset_detection("sampler_unset")
                     CLOCK.sleep(0.02)
                     continue
+                gray_n = fast_geo.normalize_frame(gray)
                 try:
-                    good_hist = sampler.thickness(gray, 140)
+                    good_hist = sampler.thickness(gray_n, 140)
                     great_hist = sampler.thickness(gray, 205)
                 except Exception as exc:
                     log("wiggle_thickness_error", error=repr(exc))
                     good_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
                     great_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
-                thick_140 = sampler.thickness(gray, 140)
-                thick_205 = sampler.thickness(gray, 205)
+                thick_140 = sampler.thickness(gray_n, 140)
+                thick_205 = sampler.thickness(gray_n, 205)
                 zone_hist.append(thick_140)
                 struggle_hist.append(thick_205)
                 if len(struggle_hist) > 12:
@@ -1019,7 +1162,7 @@ def main(argv=None):
                 # screen can also show a bottom bar, but in that state the
                 # single-zone repair checker will not verify (different ring),
                 # so this guard costs nothing and prevents cross-mode stealing.
-                if qte_mode == "wiggle" and repair_armed:
+                if qte_mode == "wiggle" and repair_armed and hud_label != "wiggle":
                     # Hard exit: a live repair/medical HUD always wins. Keep
                     # the learned ring geometry but drop all Wiggle state so a
                     # stale dual-zone cannot press into a generator check.
@@ -1032,10 +1175,12 @@ def main(argv=None):
                     wiggle_great_history.clear()
                     dual_zone = None
                     found_zone = None
-                if qte_mode != "wiggle" and not repair_armed:
+                wiggle_allowed = (not repair_armed) or (hud_label == "wiggle")
+                if qte_mode != "wiggle" and wiggle_allowed:
                     # Carried-survivor Wiggle checks are the only in-game
-                    # checks with TWO opposing success bands. Require the
-                    # dedicated dual detector AND no repair HUD.
+                    # checks with TWO opposing success bands. Enter only when
+                    # the HUD label explicitly says "wiggle", or when no repair
+                    # HUD is present at all. Unknown labels stay on repair.
                     try:
                         dual_zone = fast_geo.find_dual_zone_stable(
                             wiggle_history, wiggle_great_history)
