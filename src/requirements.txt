@@ -1,0 +1,7 @@
+mss>=10
+opencv-python
+numpy
+pillow
+pystray
+dxcam
+comtypes

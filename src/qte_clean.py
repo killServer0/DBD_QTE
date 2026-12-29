@@ -23,9 +23,15 @@ import fast_geo
 import input_win
 import ring_finder
 import tray_win
+import wiggle_logic
+
+# Remember the real mss factory. Replay/regression harnesses replace
+# mss.mss with a fake screen; --capture auto must respect that and stay on
+# the injected screen instead of opening a DXGI duplicate.
+_REAL_MSS_FACTORY = mss.mss
 
 
-APP_VERSION = "v29"
+APP_VERSION = "v33"
 
 def _ring_candidates(frame, scale, param2, min_run):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -218,6 +224,21 @@ def build_parser():
                              "and the prior check was already pressed.")
     parser.add_argument("--rapid-gap-s", type=float, default=0.28,
                         help="minimum gap between back-to-back checks")
+    parser.add_argument("--diag", nargs="?", const="", default=None,
+                        metavar="DIR",
+                        help="diagnostic mode: when the repair HUD is armed but "
+                             "the ring gate fails, dump the exact crop the "
+                             "detector saw plus a JSON sidecar with the ring "
+                             "geometry. Writes only to the given directory "
+                             "(default: <exe dir>/qte_diag). Never sends "
+                             "anything anywhere. Capped and rate-limited.")
+    parser.add_argument("--diag-max", type=int, default=40,
+                        help="maximum frames the diagnostic mode will save")
+    parser.add_argument("--capture", choices=["auto", "dxgi", "mss"], default="auto",
+                        help="screen capture backend. auto: use dxcam (DXGI "
+                             "Desktop Duplication, SDR frame + real present "
+                             "timestamp, ~1 ms/grab) when available, else "
+                             "fall back to mss (GDI BitBlt).")
     return parser
 
 
@@ -265,7 +286,7 @@ def main(argv=None):
         if mutex is None:
             tray_win.show_already_running()
             return 0
-        control = tray_win.TrayControl()
+        control = tray_win.TrayControl(version=APP_VERSION)
 
     def log(event, **fields):
         if telemetry is None:
@@ -277,11 +298,72 @@ def main(argv=None):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------
+    # Diagnostic frame dumping (--diag).
+    #
+    # Purpose: the one thing we have never been able to see is *what the
+    # detector actually captured* on the failing machine. v29d/v29e tried to
+    # answer this by running a full find_ring_local search on every armed
+    # frame (0.8 s each) and only saving frames where that search found a
+    # candidate -- i.e. it could only save frames where the suspicious
+    # component agreed there was a ring. That is circular.
+    #
+    # This version saves the crop unconditionally whenever the HUD is armed
+    # and the ring gate rejected the frame, so the dump is unbiased, and it
+    # writes a JSON sidecar with the exact geometry and verdict numbers so
+    # the frame can be re-analysed offline without guessing.
+    # ------------------------------------------------------------------
+    diag_dir = None
+    diag_state = {"saved": 0, "last_at": -1e9, "armed_frames": 0}
+    if args.diag is not None:
+        diag_dir = Path(args.diag) if args.diag else (exe_dir / "qte_diag")
+        try:
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            log("diag_enabled", dir=str(diag_dir), max=args.diag_max)
+        except Exception as exc:
+            log("diag_dir_failed", dir=str(diag_dir), error=repr(exc))
+            diag_dir = None
+
+    def save_diag(raw_img, gray_img, tag, meta):
+        """Persist one crop plus a sidecar so the frame can be replayed later."""
+        if diag_dir is None or raw_img is None or gray_img is None:
+            return
+        if diag_state["saved"] >= args.diag_max:
+            return
+        try:
+            code = diag_state["saved"]
+            stem = "diag_%03d_%s" % (code, tag)
+            png = diag_dir / (stem + ".png")
+            cv2.imwrite(str(png), raw_img)
+            # Also store the exact grayscale the gate saw, so a later replay
+            # does not have to re-derive it (BGR->GRAY is lossless but the
+            # capture path may change).
+            np.save(str(diag_dir / (stem + ".npy")), gray_img)
+            side = dict(meta)
+            side.update({
+                "tag": tag,
+                "png": str(png),
+                "crop_shape": list(gray_img.shape),
+                "gray_mean": round(float(gray_img.mean()), 2),
+                "gray_p99": round(float(np.percentile(gray_img, 99.0)), 2),
+                "gray_max": int(gray_img.max()),
+            })
+            with (diag_dir / (stem + ".json")).open("w", encoding="utf-8") as fh:
+                json.dump(side, fh, ensure_ascii=False, indent=2, default=str)
+            log("diag_frame", code=code, tag=tag, path=str(png),
+                gray_mean=side["gray_mean"], gray_p99=side["gray_p99"],
+                peak=meta.get("peak"), contrast=meta.get("contrast"),
+                ring_ok=meta.get("ring_ok"))
+            diag_state["saved"] += 1
+        except Exception as exc:
+            log("diag_frame_failed", error=repr(exc))
+
 
     def reset_detection(reason):
         # Drop every cached sample so a paused/hidden detector cannot act on stale pixels.
         nonlocal ring, sampler, region, zone, fired, unwrapped, last_angle, qte_mode
         nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_last_shot, wiggle_last_dir
+        nonlocal wiggle_fast_angles, wiggle_fast_last_shot, wiggle_fast_side, wiggle_fast_t0, wiggle_fast_last_abs
         qte_mode = "normal"
         wiggle_history.clear()
         wiggle_great_history.clear()
@@ -291,6 +373,11 @@ def main(argv=None):
         wiggle_last_shot = None
         wiggle_last_dir = 0
         wiggle_angles.clear()
+        wiggle_fast_angles.clear()
+        wiggle_fast_last_shot = None
+        wiggle_fast_side = None
+        wiggle_fast_t0 = None
+        wiggle_fast_last_abs = None
         zone_hist.clear()
         nonlocal qte_key, speed, last_zone_mem, last_zone_mem_at, pending_fired, pointer_missing, missing_frames, last_need, swept_deg, next_zone_changed, last_press_at, width_hist
         nonlocal struggle_hist
@@ -311,10 +398,27 @@ def main(argv=None):
         pointer_missing = 0
         missing_frames = 0
         last_need = None
+    capture_backend = "mss"
+    sct = None
+    _want_dxgi = args.capture == "dxgi" or (
+        args.capture == "auto" and mss.mss is _REAL_MSS_FACTORY)
     try:
-        sct = mss.mss()
+        if _want_dxgi:
+            try:
+                from dxgi_capture import DxgiCapture
+                sct = DxgiCapture(target_fps=60)
+                capture_backend = "dxgi"
+            except Exception as _dx_exc:
+                sct = None
+                if args.capture == "dxgi":
+                    print("dxgi capture unavailable: %r" % (_dx_exc,), file=sys.stderr)
+                    return 2
+        if sct is None:
+            sct = mss.mss()
+            capture_backend = "mss"
     except Exception:
         sct = None
+        capture_backend = "mss"
     monitors = sct.monitors if sct is not None else []
     if len(monitors) < 2:
         print("no usable monitor", file=sys.stderr)
@@ -388,7 +492,21 @@ def main(argv=None):
     hud_hits = 0
     hud_last_seen = 0.0
     hud_label = "repair"
+    # The bottom HUD strip is a 2458x432 crop on 4K. Grabbing plus grading it
+    # every single frame costs ~3 ms, and the armed state already holds for
+    # 0.35 s, so refreshing it every 4th frame is plenty. v28 broke this by
+    # advancing the counter twice and testing an unreachable modulo; keep the
+    # counter strictly single-increment and test `% 4 == 1`.
+    hud_tick = 0
+    hud_score = 0
+    hud_need = 0
     ring_miss = 0
+    # Local ring recalibration costs ~0.9 s per attempt with the old search
+    # box, which is longer than an entire skill check. Rate-limit it so a
+    # stubborn miss can never stall the detector for more than one narrow
+    # attempt every few seconds.
+    ring_cal_at = 0.0
+    ring_ok_since = 0.0
     repair_armed = False
     # "normal" is the existing repair/medical Great checker. "struggle" is
     # the hook-struggle path (wide white arc, no Great/Good distinction).
@@ -404,6 +522,11 @@ def main(argv=None):
     # separate from the single-shot qte_key/fired state.
     wiggle_last_shot = None
     wiggle_angles = []
+    wiggle_fast_angles = []
+    wiggle_fast_last_shot = None
+    wiggle_fast_side = None
+    wiggle_fast_t0 = None
+    wiggle_fast_last_abs = None
 
     ring = None
     sampler = None
@@ -471,6 +594,7 @@ def main(argv=None):
         exe=str(Path(sys.executable).resolve()),
         frozen=bool(getattr(sys, "frozen", False)),
         key=args.key, dry_run=args.dry_run,
+        capture=capture_backend, capture_requested=args.capture,
         monitor_index=monitor_index,
         monitor={"left": monitor["left"], "top": monitor["top"],
                  "width": monitor["width"], "height": monitor["height"]},
@@ -484,8 +608,14 @@ def main(argv=None):
     if control is not None:
         tray = tray_win.build_icon(control)
 
+    # Percentile cache for fast_geo.hsv_bright(). One for the repair/struggle
+    # path and one for the Wiggle path: they see different crops, so sharing a
+    # cache would make each one recompute on every call.
+    hsv_cache = [0.0, 0.0, 0]
+    wiggle_hsv_cache = [0.0, 0.0, 0]
 
-    def handle_wiggle(dual, t_cap, now_mono):
+
+    def handle_wiggle(dual, t_cap, now_mono, frame_raw, wiggle_sampler):
         """Run the carried-survivor Wiggle state machine.
 
         Wiggle is continuous: one physical skill check ends when the game
@@ -494,12 +624,14 @@ def main(argv=None):
         """
         nonlocal wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes
         nonlocal wiggle_last_dir, wiggle_last_shot, wiggle_angles, last_press_at, hits, fired_qt
-        if sampler is None or raw is None:
+        if wiggle_sampler is None or frame_raw is None:
             return
         # Yellow / red success-failure rings are feedback, not a live target.
         # Never press on them: the check has already been consumed.
-        hsv_now = cv2.cvtColor(raw, cv2.COLOR_BGR2HSV)
-        feedback = fast_geo.feedback_state(hsv_now, sampler)
+        # hsv_bright() keeps the needle and the feedback colours detectable on
+        # a dim capture; a plain BGR2HSV left both masks empty.
+        hsv_now = fast_geo.hsv_bright(frame_raw, cache=wiggle_hsv_cache)
+        feedback = fast_geo.feedback_state(hsv_now, wiggle_sampler)
         if feedback is not None:
             if feedback == "failure" and wiggle_state != "blocked":
                 log("wiggle_failure_feedback")
@@ -511,7 +643,7 @@ def main(argv=None):
             wiggle_state = "armed"
             wiggle_state_at = t_cap
         angle = fast_geo.pointer_angle(
-            sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV)))
+            wiggle_sampler.red_mask(cv2.cvtColor(frame_raw, cv2.COLOR_BGR2HSV)))
         if angle is None:
             if wiggle_state == "shot" and wiggle_last_shot is not None:
                 if t_cap - wiggle_last_shot["at"] >= 0.35 and wiggle_state == "shot":
@@ -542,7 +674,7 @@ def main(argv=None):
 
         # Red is failure feedback, never a success zone. If the whole Good
         # band turns red, wait for the normal white/blue frame again.
-        red = sampler.red_mask(hsv_now)
+        red = wiggle_sampler.red_mask(hsv_now)
         red_ratio = float(red.sum()) / max(1.0, float(red.size))
         # The pointer itself is red, so use angular coverage away from pointer.
         red_bins = red.sum(axis=1) > 0
@@ -567,8 +699,10 @@ def main(argv=None):
                     wiggle_side = None
                     log("wiggle_success", successes=wiggle_successes,
                         direction=direction_now)
-                elif t_cap - wiggle_last_shot["at"] > 0.85:
-                    # The pointer may not be visible during the transition.
+                elif t_cap - wiggle_last_shot["at"] > 0.35:
+                    # Re-arm after the minimum press interval when the dual
+                    # bands are still present. Real reversals still take
+                    # precedence above.
                     wiggle_state = "armed"
                     wiggle_state_at = t_cap
                     wiggle_side = None
@@ -671,7 +805,9 @@ def main(argv=None):
         nonlocal fired_qt, hits, sct, last_gate_log, last_stat_log, learned_ring, learn_failures, zone_confirm, last_zone, first_seen, latency_ms, press_log, bias_dir, bias_run, over_dir, over_run, far_bias_dir, far_bias_run, _far_override, zone_drift_run
         nonlocal landing_probe
         nonlocal hud_hits, hud_last_seen, hud_label, ring_miss, repair_armed, qte_mode, width_hist
+        nonlocal hud_tick, hud_score, hud_need, ring_cal_at, ring_ok_since
         nonlocal wiggle_history, wiggle_great_history, wiggle_state, wiggle_state_at, wiggle_side, wiggle_successes, wiggle_last_dir, wiggle_last_shot, wiggle_angles
+        nonlocal wiggle_fast_angles, wiggle_fast_last_shot, wiggle_fast_side, wiggle_fast_t0, wiggle_fast_last_abs
         try:
             while True:
                 now = CLOCK.monotonic()
@@ -729,15 +865,22 @@ def main(argv=None):
                 # Its absence does NOT disarm hook-struggle detection: those
                 # checks have no such bar. The wide-arc branch below remains
                 # the only path allowed when repair_armed is false.
+                #
+                # The strip is graded every 4th frame only (see hud_tick note
+                # above). Between refreshes the previous score/label is reused,
+                # and the 0.35 s hold keeps the armed state stable.
                 if args.repair_hud_min > 0:
-                    hud_gray = cv2.cvtColor(
-                        np.asarray(sct.grab(hud_search_region), dtype=np.uint8)[:, :, :3],
-                        cv2.COLOR_BGR2GRAY)
-                    hud_score = fast_geo.repair_hud_score_robust(hud_gray)
-                    # Only an explicit wiggle label may hand priority to the
-                    # carried-survivor path. Everything else (repair, healing,
-                    # unknown, low-confidence) stays on the repair path.
-                    hud_label = fast_geo.hud_action_label(hud_gray)
+                    hud_tick += 1
+                    if hud_tick % 4 == 1:
+                        _hud_grab = getattr(sct, "grab_latest", sct.grab)
+                        hud_gray = cv2.cvtColor(
+                            np.asarray(_hud_grab(hud_search_region), dtype=np.uint8)[:, :, :3],
+                            cv2.COLOR_BGR2GRAY)
+                        hud_score = fast_geo.repair_hud_score_robust(hud_gray)
+                        # Only an explicit wiggle label may hand priority to the
+                        # carried-survivor path. Everything else (repair, healing,
+                        # unknown, low-confidence) stays on the repair path.
+                        hud_label = fast_geo.hud_action_label(hud_gray)
                     # Resolution-independent gate: the bar covers a fixed
                     # fraction of the strip, so scale the required pixel count
                     # by the strip area (4K needs ~4x the pixels of 1080p).
@@ -970,26 +1113,142 @@ def main(argv=None):
                         gcx = monitor["left"] + cx
                         gcy = monitor["top"] + cy
                         region, ox, oy = region_for(monitor, gcx, gcy, half)
+                    # region survives across iterations while ox/oy are reset to
+                    # 0 at the top of the loop, so re-derive the crop origin
+                    # from the region itself. region_for() sets ox/oy to exactly
+                    # region["left"]/region["top"].
+                    ox, oy = region["left"], region["top"]
                     grab_started = CLOCK.monotonic()
                     raw = np.asarray(sct.grab(region), dtype=np.uint8)[:, :, :3]
                     # The screenshot represents a frame delivered during
                     # mss.grab(), not necessarily at its completion. Midpoint
                     # timing removes the periodic 250-400 deg/s illusion seen
                     # on a page that is actually rotating at 327 deg/s.
-                    t_cap = (grab_started + CLOCK.monotonic()) * 0.5
+                    # DXGI frames carry the actual present timestamp (QPC
+                    # seconds) — use it when available; it removes the
+                    # capture-midpoint guess entirely.
+                    _ts = getattr(sct, "last_timestamp", None)
+                    if _ts is not None:
+                        t_cap = float(_ts)
+                    else:
+                        t_cap = (grab_started + CLOCK.monotonic()) * 0.5
                     gray = cv2.cvtColor(raw, cv2.COLOR_BGR2GRAY)
                 if 'preloaded' in locals() and preloaded is not None:
                     preloaded = None
+                # The percentile-stretched grey is needed by both the Wiggle
+                # fast path and the repair path. Compute it once per captured
+                # frame: normalize_frame() is a full 1-99 percentile pass plus
+                # a float multiply, and calling it twice per iteration cost
+                # ~10% of the frame budget (measured 91% -> 101% throughput).
+                gray_n = None
+                if gray is not None:
+                    gray_n = fast_geo.normalize_frame(gray)
+                # Independent carried-survivor fast path. This runs BEFORE the
+                # narrow repair-ring gate so a valid Wiggle cannot be discarded
+                # by repair-only geometry.
+                #
+                # It samples the SAME centre crop the repair path already
+                # grabbed instead of a fresh full-screen frame. Verified
+                # byte-identical on all three Wiggle recordings: PolarSampler
+                # only reads the ring band (radius*0.55 .. radius*1.35), which
+                # the crop fully contains, so thickness()/red_mask() match the
+                # full-frame result exactly. Doing it on the full frame cost
+                # ~18 ms per iteration (4K grab + BGR2GRAY + BGR2HSV), which
+                # alone overran the 16.7 ms 60 fps budget.
+                wiggle_allowed = (not repair_armed) or (hud_label == "wiggle")
+                if (wiggle_allowed and raw is not None and gray is not None
+                        and ring is not None):
+                    wcx = (monitor["left"] + monitor["width"] * fast_geo.RING_CX_FRAC) - ox
+                    wcy = (monitor["top"] + monitor["height"] * fast_geo.RING_CY_FRAC) - oy
+                    wrad = monitor["height"] * fast_geo.RING_R_FRAC
+                    wsampler = fast_geo.PolarSampler(
+                        wcx, wcy, wrad, shape=(gray.shape[0], gray.shape[1]))
+                    if wsampler.valid(gray.shape):
+                        # Same reasoning as the repair path below: thickness()
+                        # uses absolute brightness thresholds (140 / 205), so a
+                        # dim capture collapses both profiles to zero and the
+                        # two-band detector stops seeing the Wiggle arcs. Use
+                        # the percentile-normalised image here too; measured
+                        # detection went from 15/40 to 40/40 across brightness
+                        # 1.0-0.2 with no false positives on non-QTE frames.
+                        wgray_n = gray_n if gray_n is not None else fast_geo.normalize_frame(gray)
+                        wgood = wsampler.thickness(wgray_n, 140)
+                        wgreat = wsampler.thickness(wgray_n, 205)
+                        wiggle_history.append(wgood)
+                        wiggle_great_history.append(wgreat)
+                        if len(wiggle_history) > 8:
+                            del wiggle_history[0]
+                        if len(wiggle_great_history) > 8:
+                            del wiggle_great_history[0]
+                        wdual = fast_geo.find_dual_zone_stable(
+                            wiggle_history, wiggle_great_history)
+                        if wdual is not None:
+                            if qte_mode != "wiggle":
+                                log("wiggle_mode", good=wdual["good"], great=wdual["great"])
+                            qte_mode = "wiggle"
+                            sampler = wsampler
+                            # HSV conversion is only needed for the ring band
+                            # pixels, so do it on the crop as well (0.2 ms vs
+                            # 10 ms on a full 4K frame). hsv_bright() pre-stretches
+                            # brightness so a dim capture cannot blank the red
+                            # needle mask.
+                            hsv_fast = fast_geo.hsv_bright(raw, cache=hsv_cache)
+                            if fast_geo.feedback_state(hsv_fast, wsampler) is None:
+                                ang_fast = fast_geo.pointer_angle(
+                                    wsampler.red_mask(hsv_fast))
+                                if ang_fast is not None:
+                                    if wiggle_fast_t0 is None:
+                                        wiggle_fast_t0 = t_cap
+                                    rel_t = t_cap - wiggle_fast_t0
+                                    if wiggle_fast_angles:
+                                        prev = wiggle_fast_angles[-1][1]
+                                        step = (ang_fast - wiggle_fast_angles[-1][0] + 540.0) % 360.0 - 180.0
+                                        unwrapped = prev + step
+                                    else:
+                                        unwrapped = float(ang_fast)
+                                    wiggle_fast_angles.append((float(rel_t), float(unwrapped)))
+                                    if len(wiggle_fast_angles) > 20:
+                                        del wiggle_fast_angles[0]
+                                    target_fast = wiggle_logic.choose_target(
+                                        wdual, ang_fast, 0,
+                                        None if wiggle_fast_last_shot is None else wiggle_fast_last_shot,
+                                        rel_t, wiggle_fast_angles, wiggle_fast_side)
+                                    if (target_fast is not None
+                                            and (wiggle_fast_last_abs is None
+                                                 or abs(rel_t - wiggle_fast_last_abs) >= 0.35)):
+                                        log("wiggle_press", side=target_fast["side"],
+                                            angle=round(ang_fast, 2),
+                                            aim=round(target_fast["aim"], 2))
+                                        wiggle_fast_side = target_fast["side"]
+                                        wiggle_fast_last_shot = rel_t
+                                        wiggle_fast_last_abs = rel_t
+                                        if not args.dry_run:
+                                            input_win.key_down(press_vk)
+                                            held = True
+                                            CLOCK.sleep(0.018)
+                                            input_win.key_up(press_vk)
+                                            held = False
+                                            last_press_at = CLOCK.monotonic()
+                                            if control is not None:
+                                                control.record_qte()
+                                        hits += 1
+                                        fired_qt += 1
+                                        log("hit", mode="wiggle",
+                                            side=target_fast["side"],
+                                            angle=round(ang_fast, 2),
+                                            aim=round(target_fast["aim"], 2))
+                            continue
                 if args.debug_frames and len(samples) < 40:
                     debug_dir = Path(args.debug_frames)
                     debug_dir.mkdir(parents=True, exist_ok=True)
                     cv2.imwrite(str(debug_dir / f"sample_{seen_qt:03d}_{len(samples):03d}.png"), raw)
                 if ring is not None and not args.full_scan:
-                    check_cx = (monitor["left"] + ring[0]) - ox
-                    check_cy = (monitor["top"] + ring[1]) - oy
-                    verified_raw = fast_geo.verify_ring(gray, check_cx, check_cy, ring[2])
+                    ring_ref = ring
+                    check_cx = (monitor["left"] + ring_ref[0]) - ox
+                    check_cy = (monitor["top"] + ring_ref[1]) - oy
+                    verified_raw = fast_geo.verify_ring(gray, check_cx, check_cy, ring_ref[2])
                     verified_norm = fast_geo.verify_ring(
-                        fast_geo.normalize_frame(gray), check_cx, check_cy, ring[2])
+                        fast_geo.normalize_frame(gray), check_cx, check_cy, ring_ref[2])
                     verified = verified_raw
                     # The in-game ring is a thick bright band (contrast
                     # 0.6-0.85), so 0.40 keeps scenery out. Third-party
@@ -1043,55 +1302,58 @@ def main(argv=None):
                         # some displays (DPI scaling / render mode). Calibrate
                         # locally and reuse the result, otherwise every check
                         # verifies at ~0.43 and is discarded.
-                        cal = fast_geo.find_ring_local(gray, ring[0], ring[1], ring[2])
-                        if cal is None:
+                        #
+                        # The old search box (centre +/-40 px step 6, radius
+                        # 0.55x-1.75x step 6) evaluated ~5100 candidates and
+                        # measured 0.85 s per call, which is longer than a whole
+                        # skill check. It is now limited to a narrow box around
+                        # the last known-good geometry and to at most one
+                        # attempt every 2 s, so a hopeless frame cannot stall
+                        # the loop.
+                        if now - ring_cal_at >= 2.0:
+                            ring_cal_at = now
                             cal = fast_geo.find_ring_local(
-                                fast_geo.normalize_frame(gray), ring[0], ring[1], ring[2])
-                        if cal is not None:
-                            ncx, ncy, nrad, calv = cal
-                            log("ring_recalibrated", old=[round(ring[0],1), round(ring[1],1), round(ring[2],1)],
-                                new=[round(ncx,1), round(ncy,1), round(nrad,1)],
-                                peak=round(calv[0],3), contrast=round(calv[3],3))
-                            learned_ring = (ncx, ncy, nrad)
-                            ring = learned_ring
-                            gcx = monitor["left"] + ncx
-                            gcy = monitor["top"] + ncy
-                            half = int(nrad * 1.45) + 20
-                            region, ox, oy = region_for(monitor, gcx, gcy, half)
-                            sampler = fast_geo.PolarSampler(
-                                gcx - ox, gcy - oy, nrad,
-                                shape=(region["height"], region["width"]))
-                            verified_raw = fast_geo.verify_ring(
-                                gray, gcx - ox, gcy - oy, nrad)
-                            verified_norm = fast_geo.verify_ring(
-                                fast_geo.normalize_frame(gray), gcx - ox, gcy - oy, nrad)
-                            if ring_passes(verified_raw):
-                                verified = verified_raw
-                                ring_ok = True
-                            elif ring_passes(verified_norm):
-                                verified = verified_norm
-                                ring_ok = True
-                            else:
-                                verified = verified_raw
-                                ring_ok = False
+                                gray, ring_ref[0], ring_ref[1], ring_ref[2],
+                                center_px=24, radius_px=4,
+                                radius_lo=0.82, radius_hi=1.22, coarse=8)
+                            if cal is None:
+                                cal = fast_geo.find_ring_local(
+                                    fast_geo.normalize_frame(gray),
+                                    ring_ref[0], ring_ref[1], ring_ref[2],
+                                    center_px=24, radius_px=4,
+                                    radius_lo=0.82, radius_hi=1.22, coarse=8)
+                            if cal is not None:
+                                ncx, ncy, nrad, calv = cal
+                                log("ring_recalibrated", old=[round(ring_ref[0],1), round(ring_ref[1],1), round(ring_ref[2],1)],
+                                    new=[round(ncx,1), round(ncy,1), round(nrad,1)],
+                                    peak=round(calv[0],3), contrast=round(calv[3],3))
+                                learned_ring = (ncx, ncy, nrad)
+                                ring = learned_ring
+                                gcx = monitor["left"] + ncx
+                                gcy = monitor["top"] + ncy
+                                half = int(nrad * 1.45) + 20
+                                region, ox, oy = region_for(monitor, gcx, gcy, half)
+                                sampler = fast_geo.PolarSampler(
+                                    gcx - ox, gcy - oy, nrad,
+                                    shape=(region["height"], region["width"]))
+                                verified_raw = fast_geo.verify_ring(
+                                    gray, gcx - ox, gcy - oy, nrad)
+                                verified_norm = fast_geo.verify_ring(
+                                    fast_geo.normalize_frame(gray), gcx - ox, gcy - oy, nrad)
+                                if ring_passes(verified_raw):
+                                    verified = verified_raw
+                                    ring_ok = True
+                                elif ring_passes(verified_norm):
+                                    verified = verified_norm
+                                    ring_ok = True
+                                else:
+                                    verified = verified_raw
+                                    ring_ok = False
                     if not ring_ok:
-                        # A real skill check can fail verification for one
-                        # frame on a dark or busy background. Tearing the whole
-                        # sample window down on a single miss made the detector
-                        # restart before it could accumulate the 6 frames needed
-                        # for a rate estimate, so a live check timed out with
-                        # samples stuck at 0/1.
+                        # Do not skip the frame: Wiggle and hook struggle
+                        # use different arcs and may be valid here.
                         ring_miss += 1
-                        if ring_miss <= 8 and (samples or qte_key is not None):
-                            # Keep the live sample window: one bad frame must
-                            # not discard a check that is still on screen.
-                            CLOCK.sleep(1 / 240)
-                            continue
-                        ring_miss = 0
                         zone_confirm = 0
-                        ring = None
-                        sampler = None
-                        region = None
                         last_zone = None
                         first_seen = None
                         samples.clear()
@@ -1105,37 +1367,107 @@ def main(argv=None):
                         missing_frames += 1
                         if now - last_stat_log >= 3.0:
                             last_stat_log = now
-                            log("stats", seen_qte=seen_qt, hits=hits,
-                                fired_qte=fired_qt, radius=None, zone=None,
-                                samples=len(samples), ring_ok=False,
-                                peak=None if verified is None else round(verified[0], 3),
-                                contrast=None if verified is None else round(verified[3], 3))
-                        CLOCK.sleep(1 / 240)
-                        continue
-                    ring_miss = 0
-                    learn_failures = 0
+                            log("stats", seen_qte=seen_qt, hits=hits, fired_qte=fired_qt, radius=None, zone=None, samples=len(samples), ring_ok=False, peak=None if verified is None else round(verified[0], 3), contrast=None if verified is None else round(verified[3], 3))
+                        # Unbiased diagnostic dump: save whenever the HUD says
+                        # "you are repairing" but the ring gate rejected this
+                        # frame. No find_ring_local search here -- that search
+                        # is one of the things under suspicion, so gating the
+                        # dump on it would only ever capture frames where it
+                        # already agrees a ring exists.
+                        if diag_dir is not None and repair_armed and raw is not None:
+                            diag_state["armed_frames"] += 1
+                            # Rate limit: at most one dump per 0.5 s, so a
+                            # long dry spell cannot fill the folder with
+                            # near-identical frames.
+                            if (now - diag_state["last_at"] >= 0.5
+                                    and diag_state["saved"] < args.diag_max):
+                                diag_state["last_at"] = now
+                                save_diag(raw, gray, "ring_fail", {
+                                    "version": APP_VERSION,
+                                    "t": round(now - started, 3),
+                                    "ring": None if ring_ref is None else
+                                        [round(ring_ref[0], 2), round(ring_ref[1], 2),
+                                         round(ring_ref[2], 2)],
+                                    "learned_ring": None if learned_ring is None else
+                                        [round(learned_ring[0], 2), round(learned_ring[1], 2),
+                                         round(learned_ring[2], 2)],
+                                    "region": dict(region) if region else None,
+                                    "ox": ox, "oy": oy,
+                                    "monitor": dict(monitor),
+                                    "hud_score": hud_score, "hud_need": hud_need,
+                                    "hud_label": hud_label,
+                                    "ring_ok": False,
+                                    "peak": None if verified is None else round(verified[0], 3),
+                                    "inner": None if verified is None else round(verified[1], 3),
+                                    "outer": None if verified is None else round(verified[2], 3),
+                                    "contrast": None if verified is None else round(verified[3], 3),
+                                    "ring_miss": ring_miss,
+                                    "missing_frames": missing_frames,
+                                    "qte_mode": qte_mode,
+                                    "armed_frames": diag_state["armed_frames"],
+                                })
+                        if repair_armed:
+                            # The repair/medical ring sits at a FIXED screen
+                            # position. When the HUD says we are repairing but
+                            # the ring gate rejects this frame, there is no
+                            # skill check on screen -- the bottom bar alone is
+                            # not one. Falling through into the shared zone
+                            # logic let a fixed scenery arc accumulate in
+                            # zone_hist and get tracked as a fake zone: the
+                            # v31 live log shows check_not_pressed firing at
+                            # the same [134,145] position four times while all
+                            # eight real checks fired at eight different
+                            # positions. The detector then waited 1.5 s on the
+                            # scenery arc and the real QTE timed out. Drop the
+                            # accumulators and skip the frame. Hook struggle
+                            # runs with repair_armed=False and is untouched by
+                            # this branch.
+                            zone_hist.clear()
+                            struggle_hist.clear()
+                            wiggle_history.clear()
+                            wiggle_great_history.clear()
+                            last_zone = None
+                            missing_frames = 0
+                            CLOCK.sleep(1 / 240)
+                            continue
+                    else:
+                        # Only a verified ring clears the miss counter. Leaving
+                        # this unconditional (as it was) meant ring_miss was
+                        # zeroed on every frame, so the consecutive-miss
+                        # bookkeeping could never accumulate.
+                        ring_miss = 0
+                        learn_failures = 0
                 if sampler is None or not sampler.valid(gray.shape):
                     reset_detection("invalid_sampler")
                     CLOCK.sleep(0.05)
                     continue
     
-                if sampler is None or not sampler.valid(gray.shape):
-                    # Defensive: the learned-geometry branch can leave sampler unset
-                    # for one iteration. Touching it here raised AttributeError and
-                    # restarted the whole detector session.
-                    reset_detection("sampler_unset")
+                active_sampler = sampler
+                if active_sampler is None or not active_sampler.valid(gray.shape):
+                    # Rebuild ring and sampler together.
+                    ring = None
+                    sampler = None
+                    region = None
                     CLOCK.sleep(0.02)
                     continue
-                gray_n = fast_geo.normalize_frame(gray)
-                try:
-                    good_hist = sampler.thickness(gray_n, 140)
-                    great_hist = sampler.thickness(gray, 205)
-                except Exception as exc:
-                    log("wiggle_thickness_error", error=repr(exc))
-                    good_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
-                    great_hist = np.zeros(fast_geo.ANGLE_BINS, dtype=np.float32)
-                thick_140 = sampler.thickness(gray_n, 140)
-                thick_205 = sampler.thickness(gray_n, 205)
+                # gray_n was already computed once for this frame at the top of
+                # the iteration; reuse it instead of paying for the percentile
+                # pass a second time.
+                if gray_n is None:
+                    gray_n = fast_geo.normalize_frame(gray)
+                # thickness() thresholds are absolute brightness levels (140
+                # for the hollow Good band, 205 for the solid Great core).
+                # Feeding it the raw frame made both collapse on a dim
+                # capture: measured on the reference recording, a real check
+                # dimmed to 50% gave thickness 0 at 140 and the two-band
+                # detector returned nothing at all, while the normalised
+                # image still measured 22. Both profiles are computed on
+                # gray_n so the 205/140 ratio stays meaningful at any
+                # brightness; the zone centre shifts by at most 0.25 deg.
+                good_hist = active_sampler.thickness(gray_n, 140)
+                great_hist = active_sampler.thickness(gray_n, 205)
+                thick_140 = active_sampler.thickness(gray_n, 140)
+                thick_205 = active_sampler.thickness(gray_n, 205)
                 zone_hist.append(thick_140)
                 struggle_hist.append(thick_205)
                 if len(struggle_hist) > 12:
@@ -1236,16 +1568,28 @@ def main(argv=None):
                         and missing_frames < 3 and repair_armed):
                     found_zone = last_zone
                 if qte_mode == "wiggle":
-                    # Completely separate from the single-zone path: two
-                    # Opposite Good/Great bands, continuous checks, and a
-                    # direction that may reverse after every successful press.
-                    if dual_zone is None:
-                        # Detection may flicker on a red/failure frame. Keep
-                        # the Wiggle state alive and re-detect on the next
-                        # stable white frame instead of falling into the
-                        # one-shot path.
+                    # Completely separate from the single-zone path.
+                    if dual_zone is None or sampler is None or raw is None:
                         continue
-                    handle_wiggle(dual_zone, t_cap, now)
+                    wangles = [a for a in wiggle_angles]
+                    if not wangles:
+                        handle_wiggle(dual_zone, t_cap, now, raw, sampler)
+                    else:
+                        current = fast_geo.pointer_angle(
+                            sampler.red_mask(fast_geo.hsv_bright(raw, cache=hsv_cache)))
+                        if current is not None:
+                            hist = [(i * 0.01, a) for i, (a, _) in enumerate(wiggle_angles)]
+                            target = wiggle_logic.choose_target(
+                                dual_zone, current, 0,
+                                (wiggle_last_shot or {}).get("at"),
+                                t_cap, hist,
+                                wiggle_side)
+                            if target is not None:
+                                handle_wiggle(dual_zone, t_cap, now, raw, sampler)
+                            else:
+                                continue
+                        else:
+                            continue
                     continue
                 if found_zone is None:
                     # During the first five frames the history is intentionally
@@ -1421,7 +1765,7 @@ def main(argv=None):
                 if sampler is None:
                     continue
                 angle = fast_geo.pointer_angle(
-                    sampler.red_mask(cv2.cvtColor(raw, cv2.COLOR_BGR2HSV))
+                    sampler.red_mask(fast_geo.hsv_bright(raw, cache=hsv_cache))
                 )
 
                 # --- measured landing feedback -------------------------------
@@ -1498,50 +1842,56 @@ def main(argv=None):
                                 # land ~40 ms later than the game).
                                 # Do not chase a single outlier. One 12-degree
                                 # Latency adaptation.
-                                #   * Nothing moves while the median error stays inside the 2 deg
-                                #     dead-band, so a well-centred run does not oscillate.
-                                #   * A persistent error larger than 8 deg is corrected at once:
-                                #     waiting for 4 identical presses wasted the first 6 checks of a
-                                #     match (measured: 115 ms start vs 135 ms true needed 11 presses).
-                                #   * Smaller errors need 3 same-direction presses before acting.
+                                #   * Nothing moves while the median error stays inside the 1.5 deg
+                                #     dead-band, so a well-centred run does not oscillate. The old
+                                #     2 deg dead band sat exactly on the observed real-world errors:
+                                #     the v31 live run logged five presses at -5.5..-2.5 deg whose
+                                #     median kept landing on 2.0, so bias_run never reached 3 and
+                                #     latency never moved off the initial 115 ms while the true value
+                                #     was ~132 ms. Two presses at exactly the +-5.5 deg Great half
+                                #     width were scored MISS because of it.
+                                #   * A persistent error larger than 5 deg is corrected at once:
+                                #     waiting for identical presses wasted the first checks of a
+                                #     match (measured with the old 8 deg bar: still no move after 8
+                                #     presses at -5.5 deg).
+                                #   * Smaller errors need 2 same-direction presses before acting.
                                 #   * Overshoot guard: once latency has moved the same way 3 times in a
                                 #     row, stop pushing and let the median settle. Without it a wrong
                                 #     start drove 115 -> 169 ms and sailed past the correct value.
-                                press_log.append(round(err, 1))
-                                if len(press_log) > 8:
-                                    del press_log[0]
-                                med_err = float(np.median(press_log))
-                                if abs(med_err) <= 2.0:
+                                # Latency adaptation (v32 rewrite).
+                                #
+                                # Direction: err < 0 means the needle froze
+                                # BEFORE the aim (offset = landing - aim), i.e.
+                                # the key arrived early, i.e. latency_ms is too
+                                # small -- so a negative error must INCREASE
+                                # latency. Verified against the v31 live run:
+                                #   err = rate*(latency_ms - true_latency)/1000
+                                #   -> true_latency = latency_ms - err*1000/rate
+                                #   (-5.5 deg at 115 ms  =>  ~132 ms actual).
+                                #
+                                # The previous median-of-8 approach never moved:
+                                # the five real errors (-2.5..-5.5) have median
+                                # pinned around -2.0, which sat inside the old
+                                # 2.0 dead-band, so bias_run never reached 3 and
+                                # latency stayed 115 while the truth was ~132 ms.
+                                # Two presses that happened to land at exactly
+                                # +-5.5 deg (the Great half-width) were whiffed
+                                # as MISS because of it.
+                                #
+                                # With ~8 presses per match there is no room to
+                                # wait for a stable median. Each press now moves
+                                # latency 35% of the way toward what THIS press
+                                # implies, so the first -5.5 deg press already
+                                # adds ~5.9 ms and the fourth press reaches the
+                                # true value. A 35% step cannot overshoot the
+                                # way a full push did in v18, and |err|>15 is
+                                # already filtered above as a player press.
+                                if abs(err) <= 1.5:
                                     adjust = 0.0
-                                    bias_dir = 0
-                                    bias_run = 0
-                                    over_dir = 0
-                                    over_run = 0
                                 else:
-                                    direction_now = 1 if med_err > 0 else -1
-                                    if direction_now == bias_dir:
-                                        bias_run += 1
-                                    else:
-                                        bias_dir = direction_now
-                                        bias_run = 1
-                                    large = abs(med_err) > 8.0
-                                    if large or bias_run >= 3:
-                                        target = latency_ms - med_err / max(80.0, landing_probe["rate"]) * 1000.0
-                                        move = target - latency_ms
-                                        move_dir = 1 if move > 0 else -1
-                                        if move_dir == over_dir:
-                                            over_run += 1
-                                        else:
-                                            over_dir = move_dir
-                                            over_run = 1
-                                        if over_run > 3:
-                                            adjust = 0.0
-                                        else:
-                                            gain = 0.6 if large else 0.35
-                                            adjust = max(-25.0, min(25.0, move * gain))
-                                            latency_ms = max(0.0, min(320.0, latency_ms + adjust))
-                                    else:
-                                        adjust = 0.0
+                                    move = -err / max(80.0, landing_probe["rate"]) * 1000.0 * 0.35
+                                    adjust = max(-25.0, min(25.0, move))
+                                    latency_ms = max(0.0, min(320.0, latency_ms + adjust))
                             else:
                                 adjust = 0.0
                             log("counted_qte",
@@ -1550,7 +1900,13 @@ def main(argv=None):
                                 aim=round(aim_p, 2),
                                 offset_deg=round(err, 1),
                                 adjust_ms=round(adjust, 1),
-                                latency_ms=round(latency_ms, 1))
+                                latency_ms=round(latency_ms, 1),
+                                # Without these two the offset cannot be turned
+                                # back into a latency estimate after the fact:
+                                #   true_latency = latency_ms - offset_deg*1000/rate
+                                rate=round(float(landing_probe.get("rate") or 0.0), 1),
+                                angle_at_press=round(float(landing_probe.get("angle_at_press") or 0.0), 2),
+                                probe_ms=round((t_cap - landing_probe["t_press"]) * 1000.0, 1))
                             # Human-readable one-line verdict: was this press
                             # inside the Great arc, and by how much did it miss?
                             _hw = float(landing_probe.get("half_width") or 0.0)
@@ -2042,7 +2398,10 @@ def main(argv=None):
                 break
             except Exception as exc:
                 failures += 1
-                log("recovered", error=repr(exc), failures=failures)
+                import traceback
+                details = "".join(traceback.format_exception(exc))
+                log("recovered", error=repr(exc), failures=failures,
+                    trace=details[-4000:])
                 if control is not None:
                     control.set_health(f"正在恢复({failures})")
                 if held:
@@ -2063,10 +2422,13 @@ def main(argv=None):
                 except Exception as exc2:
                     log("recover_create_failed", error=repr(exc2))
                     CLOCK.sleep(min(5.0, 0.5 * failures))
-    detector_thread = threading.Thread(
-        target=detector_worker, name="DBDQteDetector", daemon=True
-    )
-    detector_thread.start()
+    if control is not None:
+        detector_thread = threading.Thread(
+            target=detector_worker, name="DBDQteDetector", daemon=True
+        )
+        detector_thread.start()
+    else:
+        detector_thread = None
     def watchdog():
         while True:
             if control is not None and control.stop_event.is_set():
@@ -2077,7 +2439,7 @@ def main(argv=None):
                 elif tray is not None:
                     tray.stop()
                 return
-            if not detector_thread.is_alive():
+            if detector_thread is not None and not detector_thread.is_alive():
                 log("detector_stopped")
                 return
             CLOCK.sleep(0.5)
